@@ -230,6 +230,22 @@ fn read(file: &Path, path: &str, mtime: i64, size: i64) -> Result<Scanned> {
         bitrate_kbps: properties.audio_bitrate(),
         sample_rate: properties.sample_rate(),
         remote_id: None,
+        recording_id: tag
+            .and_then(|t| t.get_string(ItemKey::MusicBrainzRecordingId))
+            .and_then(mbid),
         favorite: None,
     })
+}
+
+/// `text` when it has the shape of a MusicBrainz id,
+/// `98255a8c-017a-4bc7-8dd6-1fa36124572b`: a tag may hold anything, and a
+/// service refuses a listen whose id has another shape.
+fn mbid(text: &str) -> Option<String> {
+    let text = text.trim();
+    let shaped = text.len() == 36
+        && text.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        });
+    shaped.then(|| text.to_ascii_lowercase())
 }

@@ -5,12 +5,16 @@ mod cache;
 mod control;
 mod daemon;
 mod jellyfin;
+mod lastfm;
 mod library;
+mod listenbrainz;
 mod musicbrainz;
 mod paths;
 mod player;
 mod retag;
 mod scan;
+mod scrobble;
+mod secret;
 
 use std::{
     env,
@@ -22,9 +26,15 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
-    control::Request, jellyfin::Jellyfin, library::Library, musicbrainz::MusicBrainz,
-    scan::Progress,
+    control::Request, jellyfin::Jellyfin, lastfm::LastFm, library::Library,
+    listenbrainz::ListenBrainz, musicbrainz::MusicBrainz, scan::Progress,
 };
+
+/// Who clio says it is to the services it asks.
+const AGENT: &str = concat!("clio/", env!("CARGO_PKG_VERSION"));
+
+/// How many listens `clio listens` prints.
+const LISTENS: usize = 50;
 
 const USAGE: &str = "\
 usage:
@@ -38,6 +48,16 @@ usage:
                                      release RELEASE (default: the best match) would
                                      change in the tags of ALBUM's files
   clio tag --write ALBUM RELEASE     write those tags into the files
+  clio listenbrainz COMMAND...       scrobble to ListenBrainz; COMMAND prints the user
+                                     token, and runs when clio needs it
+  clio lastfm authorize COMMAND...   have a Last.fm user approve an API account, and
+                                     print the session key that comes of it; COMMAND
+                                     prints the account's API key and shared secret
+  clio lastfm COMMAND...             scrobble to Last.fm; COMMAND prints the API key,
+                                     the shared secret and the session key
+  clio listenbrainz|lastfm --off     stop scrobbling there
+  clio listens                       print the last listens, and where each has yet
+                                     to go
   clio ctl toggle|next|prev|stop|status
                                      control the player; prints its status as JSON
   clio watch                         print the status as JSON at every playback change
@@ -70,6 +90,29 @@ fn run() -> Result<()> {
         ["tag", "--write", album, release] => tag(album, Some(release), true),
         ["tag", album] => tag(album, None, false),
         ["tag", album, release] => tag(album, Some(release), false),
+        ["listenbrainz", "--off"] => {
+            ListenBrainz::disconnect(&Library::open(&paths::database()?)?)?;
+            println!("No listen goes to ListenBrainz any more");
+            Ok(())
+        }
+        ["listenbrainz", command @ ..] if !command.is_empty() => {
+            let name = ListenBrainz::connect(&Library::open(&paths::database()?)?, command)?;
+            println!("Scrobbling to ListenBrainz as {name}");
+            Ok(())
+        }
+        ["lastfm", "--off"] => {
+            LastFm::disconnect(&Library::open(&paths::database()?)?)?;
+            println!("No listen goes to Last.fm any more");
+            Ok(())
+        }
+        ["lastfm", "authorize", command @ ..] if !command.is_empty() => authorize(command),
+        ["lastfm", command @ ..] if !command.is_empty() => {
+            let library = Library::open(&paths::database()?)?;
+            let name = LastFm::connect(&library, command).context("Last.fm")?;
+            println!("Scrobbling to Last.fm as {name}");
+            Ok(())
+        }
+        ["listens"] => listens(),
         ["ctl", name] => {
             let request =
                 Request::named(name).with_context(|| format!("unknown command {name:?}"))?;
@@ -205,6 +248,42 @@ fn tag(album: &str, release: Option<&str>, write: bool) -> Result<()> {
         let roots = library.roots()?;
         scan::scan(&mut library, &roots, |_| {})?;
         println!("Wrote the tags of {} files", written.files);
+    }
+    Ok(())
+}
+
+/// `clio lastfm authorize`: has the user approve the API account in a
+/// browser, and prints the session key that comes of it.
+fn authorize(command: &[&str]) -> Result<()> {
+    let (name, session) = LastFm::authorize(command, |address| {
+        println!("Approve the API account at\n  {address}\nthen press Enter here.");
+        io::stdin().read_line(&mut String::new())?;
+        Ok(())
+    })
+    .context("Last.fm")?;
+    println!(
+        "Approved by {name}. The session key is\n  {session}\nKeep it with the other two: \
+         `clio lastfm COMMAND...` takes a command that prints all three."
+    );
+    Ok(())
+}
+
+/// `clio listens`: prints the last listens, the newest first, and the
+/// services each has yet to go to.
+fn listens() -> Result<()> {
+    let library = Library::open(&paths::database()?)?;
+    for logged in library.listens(LISTENS)? {
+        let listen = &logged.listen;
+        let artist = if listen.artist.is_empty() {
+            "Unknown artist"
+        } else {
+            &listen.artist
+        };
+        print!("{}  {artist} — {}", logged.at, listen.title);
+        if !logged.waiting.is_empty() {
+            print!("  (not yet at {})", logged.waiting);
+        }
+        println!();
     }
     Ok(())
 }

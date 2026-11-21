@@ -344,6 +344,7 @@ mod tests {
             favorite: false,
             remote_id: None,
             album_artist: String::new(),
+            recording_id: None,
         }
     }
 

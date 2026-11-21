@@ -8,17 +8,17 @@
 
 use std::{
     collections::HashSet,
-    process::{Command, Stdio},
     sync::{Mutex, PoisonError},
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     library::{Library, Scanned},
     scan::{Progress, Summary},
+    secret,
 };
 
 /// The setting holding the connected server.
@@ -175,26 +175,7 @@ impl Jellyfin {
         if let Some(header) = &*authorization {
             return Ok(header.clone());
         }
-        let (program, args) = self
-            .server
-            .key_command
-            .split_first()
-            .context("the key command is empty")?;
-        let output = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .with_context(|| format!("cannot run the key command {program}"))?;
-        if !output.status.success() {
-            bail!(
-                "the key command {program} failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        let key = String::from_utf8(output.stdout)
-            .with_context(|| format!("the key command {program} printed no text"))?;
-        let key = key.trim();
-        ensure!(!key.is_empty(), "the key command {program} printed nothing");
+        let key = secret::read(&self.server.key_command)?;
         Ok(authorization
             .insert(format!("MediaBrowser Token=\"{key}\""))
             .clone())
@@ -326,6 +307,7 @@ impl Jellyfin {
             ),
             sample_rate: positive(audio.and_then(|stream| stream.sample_rate)),
             remote_id: Some(item.id),
+            recording_id: None,
             favorite: Some(item.user_data.is_some_and(|data| data.is_favorite)),
         })
     }

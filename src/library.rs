@@ -1,5 +1,5 @@
-//! The library database: scanned tracks with their tags, the scanned roots
-//! and the settings.
+//! The library database: scanned tracks with their tags, the scanned roots,
+//! the settings, and the listens with what each service has yet to get.
 //!
 //! Scanned columns are rewritten by every scan. `favorite` is the user's: a
 //! scan of files leaves it alone, and a server's track takes the server's.
@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, typ
 /// Rows per page of a listing.
 pub const PAGE: u64 = 100;
 
-/// The schema, version 2.
+/// The schema, version 3.
 const SCHEMA: &str = "
 CREATE TABLE tracks (
 	id           INTEGER PRIMARY KEY,
@@ -37,13 +37,29 @@ CREATE TABLE tracks (
 	bitrate_kbps INTEGER,
 	sample_rate  INTEGER,
 	favorite     INTEGER NOT NULL DEFAULT 0,
-	remote_id    TEXT
+	remote_id    TEXT,
+	recording_id TEXT
 );
 CREATE INDEX tracks_by_album
 	ON tracks (album_artist COLLATE NOCASE, album COLLATE NOCASE, disc_no, track_no);
 CREATE TABLE roots (path TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-PRAGMA user_version = 2;
+CREATE TABLE listens (
+	id           INTEGER PRIMARY KEY,
+	listened_at  INTEGER NOT NULL,
+	title        TEXT NOT NULL,
+	artist       TEXT NOT NULL,
+	album        TEXT NOT NULL,
+	track_no     INTEGER,
+	duration_ms  INTEGER NOT NULL,
+	recording_id TEXT
+);
+CREATE TABLE unsent (
+	service TEXT NOT NULL,
+	listen  INTEGER NOT NULL REFERENCES listens (id),
+	PRIMARY KEY (service, listen)
+) WITHOUT ROWID;
+PRAGMA user_version = 3;
 ";
 
 /// What turns a version 1 database into version 2: a track may be a server's.
@@ -52,10 +68,38 @@ ALTER TABLE tracks ADD COLUMN remote_id TEXT;
 PRAGMA user_version = 2;
 ";
 
+/// What turns version 2 into version 3: a track may name its recording at
+/// MusicBrainz, and listens are kept. A file's tags may hold that name
+/// already, so the next scan reads every file again.
+const FROM_2: &str = "
+ALTER TABLE tracks ADD COLUMN recording_id TEXT;
+UPDATE tracks SET mtime = 0 WHERE remote_id IS NULL;
+CREATE TABLE listens (
+	id           INTEGER PRIMARY KEY,
+	listened_at  INTEGER NOT NULL,
+	title        TEXT NOT NULL,
+	artist       TEXT NOT NULL,
+	album        TEXT NOT NULL,
+	track_no     INTEGER,
+	duration_ms  INTEGER NOT NULL,
+	recording_id TEXT
+);
+CREATE TABLE unsent (
+	service TEXT NOT NULL,
+	listen  INTEGER NOT NULL REFERENCES listens (id),
+	PRIMARY KEY (service, listen)
+) WITHOUT ROWID;
+PRAGMA user_version = 3;
+";
+
 /// The columns of a [`Track`], in the order [`track`] reads them.
 const TRACK_COLUMNS: &str = "id, path, title, artist, album, genre, year, track_no, disc_no, \
                              duration_ms, format, bitrate_kbps, sample_rate, favorite, remote_id, \
-                             album_artist";
+                             album_artist, recording_id";
+
+/// The columns of a [`Listen`], in the order [`listen`] reads them.
+const LISTEN_COLUMNS: &str =
+    "listened_at, title, artist, album, track_no, duration_ms, recording_id";
 
 /// Library order: by album artist, album, disc and track.
 const TRACK_ORDER: &str = " ORDER BY album_artist COLLATE NOCASE, album COLLATE NOCASE, disc_no, \
@@ -86,6 +130,8 @@ pub struct Track {
     /// The artist the album is filed under; the track's artist when the
     /// file names none.
     pub album_artist: String,
+    /// The recording's id at MusicBrainz, when the file's tags name it.
+    pub recording_id: Option<String>,
 }
 
 /// What a scan read about one track: from a file's tags, or from a server's
@@ -109,6 +155,8 @@ pub struct Scanned {
     pub sample_rate: Option<u32>,
     /// The track's id on its server; `None` for a file.
     pub remote_id: Option<String>,
+    /// The recording's id at MusicBrainz, when the tags name it.
+    pub recording_id: Option<String>,
     /// The server's favorite mark; `None` leaves the library's as it is.
     pub favorite: Option<bool>,
 }
@@ -119,6 +167,31 @@ pub struct Known {
     pub id: i64,
     pub mtime: i64,
     pub size: i64,
+}
+
+/// A track that played long enough to count as listened to.
+#[derive(Clone, Debug)]
+pub struct Listen {
+    /// When it began to play, in seconds since 1970.
+    pub listened_at: u64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub track_no: Option<u32>,
+    pub duration_ms: u64,
+    /// The recording's id at MusicBrainz, when the track names it.
+    pub recording_id: Option<String>,
+}
+
+/// A listen as the log shows it.
+#[derive(Debug)]
+pub struct Logged {
+    /// When it began to play, in local time: `2026-11-21 10:31`.
+    pub at: String,
+    pub listen: Listen,
+    /// The services yet to get it, a comma between them; empty when every
+    /// service has it.
+    pub waiting: String,
 }
 
 /// An album: tracks sharing an album and an album artist.
@@ -184,14 +257,19 @@ impl Library {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        match version {
-            0 => conn.execute_batch(&format!("BEGIN;{SCHEMA}COMMIT;"))?,
-            1 => conn.execute_batch(&format!("BEGIN;{FROM_1}COMMIT;"))?,
-            2 => {}
+        // Each step brings the database one version on.
+        let steps: &[&str] = match version {
+            0 => &[SCHEMA],
+            1 => &[FROM_1, FROM_2],
+            2 => &[FROM_2],
+            3 => &[],
             newer => anyhow::bail!(
-                "{} has schema version {newer}; this clio reads version 2",
+                "{} has schema version {newer}; this clio reads version 3",
                 path.display()
             ),
+        };
+        for step in steps {
+            conn.execute_batch(&format!("BEGIN;{step}COMMIT;"))?;
         }
         Ok(Self { conn })
     }
@@ -371,6 +449,13 @@ impl Library {
         Ok(())
     }
 
+    /// Forgets the setting stored under `key`.
+    pub fn unset_setting(&self, key: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM settings WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     /// The folders scanned so far.
     pub fn roots(&self) -> Result<Vec<PathBuf>> {
         let mut stmt = self.conn.prepare("SELECT path FROM roots ORDER BY path")?;
@@ -423,9 +508,9 @@ impl Library {
             let mut stmt = tx.prepare_cached(
 				"INSERT INTO tracks (path, mtime, size, title, artist, album, album_artist, genre, year,
 				                     track_no, disc_no, duration_ms, format, bitrate_kbps, sample_rate,
-				                     remote_id, favorite)
-				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-				         COALESCE(?17, 0))
+				                     remote_id, recording_id, favorite)
+				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+				         COALESCE(?18, 0))
 				 ON CONFLICT (path) DO UPDATE SET
 					mtime = excluded.mtime, size = excluded.size, title = excluded.title,
 					artist = excluded.artist, album = excluded.album,
@@ -433,7 +518,8 @@ impl Library {
 					track_no = excluded.track_no, disc_no = excluded.disc_no,
 					duration_ms = excluded.duration_ms, format = excluded.format,
 					bitrate_kbps = excluded.bitrate_kbps, sample_rate = excluded.sample_rate,
-					remote_id = excluded.remote_id, favorite = COALESCE(?17, favorite)",
+					remote_id = excluded.remote_id, recording_id = excluded.recording_id,
+					favorite = COALESCE(?18, favorite)",
 			)?;
             for s in batch {
                 stmt.execute(params![
@@ -453,6 +539,7 @@ impl Library {
                     s.bitrate_kbps,
                     s.sample_rate,
                     s.remote_id,
+                    s.recording_id,
                     s.favorite,
                 ])?;
             }
@@ -474,12 +561,105 @@ impl Library {
         tx.commit()?;
         Ok(())
     }
+
+    /// Records `listen`, to be sent to each of `services`.
+    pub fn add_listen(&mut self, listen: &Listen, services: &[&str]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            &format!("INSERT INTO listens ({LISTEN_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
+            params![
+                i64::try_from(listen.listened_at)?,
+                listen.title,
+                listen.artist,
+                listen.album,
+                listen.track_no,
+                i64::try_from(listen.duration_ms)?,
+                listen.recording_id,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        for service in services {
+            tx.execute(
+                "INSERT INTO unsent (service, listen) VALUES (?1, ?2)",
+                params![service, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The `limit` oldest listens `service` has yet to get, with their ids.
+    pub fn unsent(&self, service: &str, limit: usize) -> Result<Vec<(i64, Listen)>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT id, {LISTEN_COLUMNS} FROM listens
+			 WHERE id IN (SELECT listen FROM unsent WHERE service = ?1)
+			 ORDER BY listened_at, id LIMIT ?2"
+        ))?;
+        let rows = stmt.query_map(params![service, i64::try_from(limit)?], |row| {
+            Ok((row.get(0)?, listen(row, 1)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Notes that `service` has the listens `ids`.
+    pub fn sent(&mut self, service: &str, ids: &[i64]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("DELETE FROM unsent WHERE service = ?1 AND listen = ?2")?;
+            for id in ids {
+                stmt.execute(params![service, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forgets what `service` has yet to get.
+    pub fn forget_unsent(&self, service: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM unsent WHERE service = ?1", [service])?;
+        Ok(())
+    }
+
+    /// The `limit` latest listens, the newest first.
+    pub fn listens(&self, limit: usize) -> Result<Vec<Logged>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT strftime('%Y-%m-%d %H:%M', listened_at, 'unixepoch', 'localtime'),
+			        COALESCE((SELECT group_concat(service, ', ' ORDER BY service)
+			                  FROM unsent WHERE listen = listens.id), ''),
+			        {LISTEN_COLUMNS}
+			 FROM listens ORDER BY listened_at DESC, id DESC LIMIT ?1"
+        ))?;
+        let rows = stmt.query_map([i64::try_from(limit)?], |row| {
+            Ok(Logged {
+                at: row.get(0)?,
+                waiting: row.get(1)?,
+                listen: listen(row, 2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 /// A non-negative integer column.
 fn count(row: &Row, at: usize) -> rusqlite::Result<u64> {
     let n: i64 = row.get(at)?;
     Ok(n.max(0).cast_unsigned())
+}
+
+/// A [`Listen`] from the [`LISTEN_COLUMNS`] of a row, the first of them at
+/// `from`.
+fn listen(row: &Row, from: usize) -> rusqlite::Result<Listen> {
+    Ok(Listen {
+        listened_at: count(row, from)?,
+        title: row.get(from + 1)?,
+        artist: row.get(from + 2)?,
+        album: row.get(from + 3)?,
+        track_no: row.get(from + 4)?,
+        duration_ms: count(row, from + 5)?,
+        recording_id: row.get(from + 6)?,
+    })
 }
 
 /// A [`Track`] from a row of [`TRACK_COLUMNS`].
@@ -501,6 +681,7 @@ fn track(row: &Row) -> rusqlite::Result<Track> {
         favorite: row.get(13)?,
         remote_id: row.get(14)?,
         album_artist: row.get(15)?,
+        recording_id: row.get(16)?,
     })
 }
 

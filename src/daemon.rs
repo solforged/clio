@@ -4,7 +4,9 @@
 //! has asked it anything for a while.
 //!
 //! One thread owns the state. The control socket's threads, the audio
-//! thread and the downloads reach it through a channel of [`Event`]s.
+//! thread and the downloads reach it through a channel of [`Event`]s. What
+//! plays, and what played long enough to count as listened to, it tells the
+//! scrobbler's thread.
 
 use std::{
     path::{Path, PathBuf},
@@ -21,6 +23,7 @@ use crate::{
     library::{Library, Track},
     paths,
     player::Engine,
+    scrobble::{self, Heard, Notice},
 };
 
 /// The setting holding the volume, in percent.
@@ -49,6 +52,8 @@ struct Now {
     track: Track,
     /// Whether the track's file is still on its way from a server.
     loading: bool,
+    /// When the track began to play, and for how long it has.
+    heard: Heard,
 }
 
 /// The daemon's state.
@@ -65,6 +70,8 @@ struct Player {
     turn: u64,
     /// Who gets a status line after every playback change.
     subscribers: Vec<Sender<Status>>,
+    /// Where the scrobbler hears what plays and what was listened to.
+    scrobbler: Sender<Notice>,
 }
 
 impl Player {
@@ -74,6 +81,7 @@ impl Player {
     /// with the reason for the last skip, having done the rest.
     fn start(&mut self, index: usize) -> Result<()> {
         self.turn += 1;
+        self.leave();
         let mut skipped = Ok(());
         for index in index..self.queue.len() {
             // A scan may have forgotten the track since it was queued.
@@ -102,8 +110,10 @@ impl Player {
                 index,
                 track,
                 loading,
+                heard: Heard::default(),
             });
             if !loading {
+                self.begun();
                 self.prefetch();
             }
             return skipped;
@@ -133,12 +143,38 @@ impl Player {
         }
     }
 
+    /// The loaded track began to play: its clock runs, and the scrobbler
+    /// hears of it.
+    fn begun(&mut self) {
+        if let Some(now) = &mut self.now {
+            now.heard.run();
+            if let Some(listen) = now.heard.listen(&now.track) {
+                // A scrobbler that could not start hears nothing.
+                let _ = self.scrobbler.send(Notice::Playing(listen));
+            }
+        }
+    }
+
+    /// Leaves the loaded track. The scrobbler hears of it if it played long
+    /// enough to count as listened to.
+    fn leave(&mut self) {
+        let Some(mut now) = self.now.take() else {
+            return;
+        };
+        now.heard.stand();
+        if now.heard.counts(&now.track)
+            && let Some(listen) = now.heard.listen(&now.track)
+        {
+            let _ = self.scrobbler.send(Notice::Listened(listen));
+        }
+    }
+
     /// Unloads the track and forgets the queue.
     fn stop(&mut self) {
         self.turn += 1;
+        self.leave();
         self.engine.stop();
         self.queue.clear();
-        self.now = None;
     }
 
     /// Plays the next track of the queue; after the last one playback stops.
@@ -181,6 +217,14 @@ impl Player {
             }
             Request::Toggle => {
                 self.engine.toggle();
+                // A track's clock stands while it is paused.
+                if let Some(now) = self.now.as_mut().filter(|now| !now.loading) {
+                    if self.engine.paused() {
+                        now.heard.stand();
+                    } else {
+                        now.heard.run();
+                    }
+                }
                 Ok(())
             }
             Request::Next => self.next(),
@@ -246,6 +290,7 @@ impl Player {
         match file.and_then(|file| self.engine.load(&file)) {
             Ok(()) => {
                 now.loading = false;
+                self.begun();
                 self.prefetch();
                 Ok(())
             }
@@ -306,9 +351,10 @@ pub fn run() -> Result<()> {
         let _ = ended.send(Event::Ended(generation));
     });
     let requests = tx.clone();
-    let _server = control::serve(move |request, reply| {
+    let server = control::serve(move |request, reply| {
         let _ = requests.send(Event::Request(request, reply));
     })?;
+    let (scrobbler, scrobbling) = scrobble::start();
     let mut player = Player {
         library,
         engine,
@@ -317,6 +363,7 @@ pub fn run() -> Result<()> {
         now: None,
         turn: 0,
         subscribers: Vec::new(),
+        scrobbler,
     };
     loop {
         let event = if player.now.is_some() {
@@ -325,8 +372,14 @@ pub fn run() -> Result<()> {
             events.recv_timeout(LINGER).ok()
         };
         let Some(event) = event else {
-            return Ok(());
+            break;
         };
         player.handle(event);
     }
+    // No request finds the daemon any more. The scrobbler still does what
+    // it was told: with the player gone, that is all it will be told.
+    drop(server);
+    drop(player);
+    let _ = scrobbling.join();
+    Ok(())
 }

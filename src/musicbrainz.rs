@@ -11,11 +11,10 @@ use std::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, de::DeserializeOwned};
 
+use crate::AGENT;
+
 /// The root of the web service.
 const ROOT: &str = "https://musicbrainz.org/ws/2";
-
-/// Who is asking. MusicBrainz slows down clients that do not say.
-const USER_AGENT: &str = concat!("clio/", env!("CARGO_PKG_VERSION"));
 
 /// MusicBrainz takes one request a second from a client.
 const PACE: Duration = Duration::from_secs(1);
@@ -155,8 +154,9 @@ struct Recording {
 
 impl MusicBrainz {
     pub fn new() -> Self {
+        // MusicBrainz slows down clients that do not say who they are.
         let config = ureq::Agent::config_builder()
-            .user_agent(USER_AGENT)
+            .user_agent(AGENT)
             .timeout_global(Some(ANSWER))
             .build();
         Self {
