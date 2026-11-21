@@ -74,7 +74,7 @@ impl Request {
 }
 
 /// A status line: `{"state":"stopped"}`, or the loaded track's fields beside
-/// `"state":"playing"` or `"state":"paused"`.
+/// `"state":"playing"`, `"state":"paused"` or `"state":"loading"`.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Status {
     #[serde(flatten)]
@@ -93,6 +93,8 @@ pub enum Playback {
     Stopped,
     Playing(Loaded),
     Paused(Loaded),
+    /// The track comes from a server and is still being downloaded.
+    Loading(Loaded),
 }
 
 impl Playback {
@@ -100,7 +102,7 @@ impl Playback {
     pub const fn loaded(&self) -> Option<&Loaded> {
         match self {
             Self::Stopped => None,
-            Self::Playing(loaded) | Self::Paused(loaded) => Some(loaded),
+            Self::Playing(loaded) | Self::Paused(loaded) | Self::Loading(loaded) => Some(loaded),
         }
     }
 }

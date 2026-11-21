@@ -1,8 +1,8 @@
 //! The library database: scanned tracks with their tags, the scanned roots
 //! and the settings.
 //!
-//! Scanned columns are rewritten by every scan; `favorite` is the user's and
-//! survives them.
+//! Scanned columns are rewritten by every scan. `favorite` is the user's: a
+//! scan of files leaves it alone, and a server's track takes the server's.
 
 use std::{
     collections::HashMap,
@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, typ
 /// Rows per page of a listing.
 pub const PAGE: u64 = 100;
 
-/// The schema, version 1.
+/// The schema, version 2.
 const SCHEMA: &str = "
 CREATE TABLE tracks (
 	id           INTEGER PRIMARY KEY,
@@ -36,18 +36,25 @@ CREATE TABLE tracks (
 	format       TEXT NOT NULL,
 	bitrate_kbps INTEGER,
 	sample_rate  INTEGER,
-	favorite     INTEGER NOT NULL DEFAULT 0
+	favorite     INTEGER NOT NULL DEFAULT 0,
+	remote_id    TEXT
 );
 CREATE INDEX tracks_by_album
 	ON tracks (album_artist COLLATE NOCASE, album COLLATE NOCASE, disc_no, track_no);
 CREATE TABLE roots (path TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
+";
+
+/// What turns a version 1 database into version 2: a track may be a server's.
+const FROM_1: &str = "
+ALTER TABLE tracks ADD COLUMN remote_id TEXT;
+PRAGMA user_version = 2;
 ";
 
 /// The columns of a [`Track`], in the order [`track`] reads them.
 const TRACK_COLUMNS: &str = "id, path, title, artist, album, genre, year, track_no, disc_no, \
-                             duration_ms, format, bitrate_kbps, sample_rate, favorite";
+                             duration_ms, format, bitrate_kbps, sample_rate, favorite, remote_id";
 
 /// Library order: by album artist, album, disc and track.
 const TRACK_ORDER: &str = " ORDER BY album_artist COLLATE NOCASE, album COLLATE NOCASE, disc_no, \
@@ -57,6 +64,7 @@ const TRACK_ORDER: &str = " ORDER BY album_artist COLLATE NOCASE, album COLLATE 
 #[derive(Clone, Debug)]
 pub struct Track {
     pub id: i64,
+    /// Where the audio is: a file's path, or the URL a server streams it at.
     pub path: String,
     pub title: String,
     /// Empty when the file has no artist tag.
@@ -72,9 +80,12 @@ pub struct Track {
     pub bitrate_kbps: Option<u32>,
     pub sample_rate: Option<u32>,
     pub favorite: bool,
+    /// The track's id on the server it comes from; `None` for a file.
+    pub remote_id: Option<String>,
 }
 
-/// What a scan read from one file.
+/// What a scan read about one track: from a file's tags, or from a server's
+/// listing.
 #[derive(Debug)]
 pub struct Scanned {
     pub path: String,
@@ -92,6 +103,10 @@ pub struct Scanned {
     pub format: &'static str,
     pub bitrate_kbps: Option<u32>,
     pub sample_rate: Option<u32>,
+    /// The track's id on its server; `None` for a file.
+    pub remote_id: Option<String>,
+    /// The server's favorite mark; `None` leaves the library's as it is.
+    pub favorite: Option<bool>,
 }
 
 /// A file the library already knows, for a scan to compare against.
@@ -167,9 +182,10 @@ impl Library {
         let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         match version {
             0 => conn.execute_batch(&format!("BEGIN;{SCHEMA}COMMIT;"))?,
-            1 => {}
+            1 => conn.execute_batch(&format!("BEGIN;{FROM_1}COMMIT;"))?,
+            2 => {}
             newer => anyhow::bail!(
-                "{} has schema version {newer}; this clio reads version 1",
+                "{} has schema version {newer}; this clio reads version 2",
                 path.display()
             ),
         }
@@ -374,22 +390,35 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Writes a batch of scanned files in one transaction: new paths are added,
-    /// known ones get their scanned columns replaced.
+    /// The tracks the library has from a server: their ids here, by their
+    /// ids there.
+    pub fn known_remote(&self) -> Result<HashMap<String, i64>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT remote_id, id FROM tracks WHERE remote_id IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Writes a batch of scanned tracks in one transaction: new paths are
+    /// added, known ones get their scanned columns replaced.
     pub fn store(&mut self, batch: &[Scanned]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
             let mut stmt = tx.prepare_cached(
 				"INSERT INTO tracks (path, mtime, size, title, artist, album, album_artist, genre, year,
-				                     track_no, disc_no, duration_ms, format, bitrate_kbps, sample_rate)
-				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+				                     track_no, disc_no, duration_ms, format, bitrate_kbps, sample_rate,
+				                     remote_id, favorite)
+				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+				         COALESCE(?17, 0))
 				 ON CONFLICT (path) DO UPDATE SET
 					mtime = excluded.mtime, size = excluded.size, title = excluded.title,
 					artist = excluded.artist, album = excluded.album,
 					album_artist = excluded.album_artist, genre = excluded.genre, year = excluded.year,
 					track_no = excluded.track_no, disc_no = excluded.disc_no,
 					duration_ms = excluded.duration_ms, format = excluded.format,
-					bitrate_kbps = excluded.bitrate_kbps, sample_rate = excluded.sample_rate",
+					bitrate_kbps = excluded.bitrate_kbps, sample_rate = excluded.sample_rate,
+					remote_id = excluded.remote_id, favorite = COALESCE(?17, favorite)",
 			)?;
             for s in batch {
                 stmt.execute(params![
@@ -408,6 +437,8 @@ impl Library {
                     s.format,
                     s.bitrate_kbps,
                     s.sample_rate,
+                    s.remote_id,
+                    s.favorite,
                 ])?;
             }
         }
@@ -415,7 +446,8 @@ impl Library {
         Ok(())
     }
 
-    /// Forgets the tracks `ids`: their files are gone.
+    /// Forgets the tracks `ids`: their files, or their server's items, are
+    /// gone.
     pub fn forget(&mut self, ids: &[i64]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
@@ -452,6 +484,7 @@ fn track(row: &Row) -> rusqlite::Result<Track> {
         bitrate_kbps: row.get(11)?,
         sample_rate: row.get(12)?,
         favorite: row.get(13)?,
+        remote_id: row.get(14)?,
     })
 }
 

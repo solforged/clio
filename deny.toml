@@ -14,6 +14,9 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CC0-1.0",
+    # Not in the template: webpki-roots, the certificate authorities ureq
+    # trusts, is data under this permissive license.
+    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     # Not in the template: rodio's Symphonia decoders and option-ext (through

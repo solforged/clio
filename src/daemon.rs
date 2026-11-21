@@ -3,18 +3,20 @@
 //! starts one when asked to play; it ends once nothing is loaded and nobody
 //! has asked it anything for a while.
 //!
-//! One thread owns the state. The control socket's threads and the audio
-//! thread reach it through a channel of [`Event`]s.
+//! One thread owns the state. The control socket's threads, the audio
+//! thread and the downloads reach it through a channel of [`Event`]s.
 
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::mpsc::{self, Sender},
+    thread,
     time::Duration,
 };
 
 use anyhow::Result;
 
 use crate::{
+    cache,
     control::{self, Loaded, Playback, Request, Status},
     library::{Library, Track},
     paths,
@@ -36,50 +38,104 @@ enum Event {
     Request(Request, Sender<Status>),
     /// The file loaded at this engine generation played to its end.
     Ended(u64),
+    /// The download begun in this turn is over: here is the file, or why
+    /// there is none.
+    Fetched(u64, Result<PathBuf>),
 }
 
-/// The track that is loaded, and where it sits in the queue.
+/// The track that is to play, and where it sits in the queue.
 struct Now {
     index: usize,
     track: Track,
+    /// Whether the track's file is still on its way from a server.
+    loading: bool,
 }
 
 /// The daemon's state.
 struct Player {
     library: Library,
     engine: Engine,
+    /// Where the downloads report.
+    events: Sender<Event>,
     /// The ids of the tracks to play, in order.
     queue: Vec<i64>,
     now: Option<Now>,
+    /// Counts starts and stops. A download reports with the turn it began
+    /// in; once the turn has moved on, nobody waits for it.
+    turn: u64,
     /// Who gets a status line after every playback change.
     subscribers: Vec<Sender<Status>>,
 }
 
 impl Player {
     /// Plays the queue from `index`, skipping what cannot be played; with
-    /// nothing left to play, playback stops. Fails with the reason for the
-    /// last skip, having done the rest.
+    /// nothing left to play, playback stops. A server's track is downloaded
+    /// first, and loading until [`Event::Fetched`] plays or skips it. Fails
+    /// with the reason for the last skip, having done the rest.
     fn start(&mut self, index: usize) -> Result<()> {
+        self.turn += 1;
         let mut skipped = Ok(());
         for index in index..self.queue.len() {
             // A scan may have forgotten the track since it was queued.
             let Some(track) = self.library.track(self.queue[index])? else {
                 continue;
             };
-            match self.engine.load(Path::new(&track.path)) {
-                Ok(()) => {
-                    self.now = Some(Now { index, track });
-                    return skipped;
+            let loading = match &track.remote_id {
+                Some(id) => {
+                    self.engine.stop();
+                    let (events, turn) = (self.events.clone(), self.turn);
+                    let (url, name) = (track.path.clone(), id.clone());
+                    thread::spawn(move || {
+                        let _ = events.send(Event::Fetched(turn, cache::fetch(&url, &name)));
+                    });
+                    true
                 }
-                Err(e) => skipped = Err(e),
+                None => match self.engine.load(Path::new(&track.path)) {
+                    Ok(()) => false,
+                    Err(e) => {
+                        skipped = Err(e);
+                        continue;
+                    }
+                },
+            };
+            self.now = Some(Now {
+                index,
+                track,
+                loading,
+            });
+            if !loading {
+                self.prefetch();
             }
+            return skipped;
         }
         self.stop();
         skipped
     }
 
+    /// Downloads the track after the loaded one, if a server has it, so that
+    /// it starts without a wait. Whatever goes wrong shows when its turn
+    /// comes.
+    fn prefetch(&self) {
+        let next = self
+            .now
+            .as_ref()
+            .and_then(|now| self.queue.get(now.index + 1))
+            .and_then(|&id| self.library.track(id).ok().flatten());
+        if let Some(Track {
+            path,
+            remote_id: Some(name),
+            ..
+        }) = next
+        {
+            thread::spawn(move || {
+                let _ = cache::fetch(&path, &name);
+            });
+        }
+    }
+
     /// Unloads the track and forgets the queue.
     fn stop(&mut self) {
+        self.turn += 1;
         self.engine.stop();
         self.queue.clear();
         self.now = None;
@@ -153,7 +209,9 @@ impl Player {
             duration_ms: now.track.duration_ms,
             volume: self.volume(),
         };
-        if self.engine.paused() {
+        if now.loading {
+            Playback::Loading(loaded)
+        } else if self.engine.paused() {
             Playback::Paused(loaded)
         } else {
             Playback::Playing(loaded)
@@ -179,6 +237,27 @@ impl Player {
             .retain(|subscriber| subscriber.send(status.clone()).is_ok());
     }
 
+    /// Plays the file a download brought, or skips the track it was for, as
+    /// a file that cannot be played is skipped.
+    fn fetched(&mut self, file: Result<PathBuf>) -> Result<()> {
+        let Some(now) = &mut self.now else {
+            return Ok(());
+        };
+        match file.and_then(|file| self.engine.load(&file)) {
+            Ok(()) => {
+                now.loading = false;
+                self.prefetch();
+                Ok(())
+            }
+            Err(e) => {
+                // The error names a URL or a file of the cache.
+                let e = e.context(format!("cannot play {}", now.track.title));
+                let next = now.index + 1;
+                self.start(next).and(Err(e))
+            }
+        }
+    }
+
     /// Applies `event` and tells whoever is to hear of it.
     fn handle(&mut self, event: Event) {
         match event {
@@ -201,6 +280,14 @@ impl Player {
                 self.publish(&status);
             }
             Event::Ended(_) => {}
+            // So is a download from a turn that is over; its file stays in
+            // the cache.
+            Event::Fetched(turn, file) if turn == self.turn => {
+                let result = self.fetched(file);
+                let status = self.status(result);
+                self.publish(&status);
+            }
+            Event::Fetched(..) => {}
         }
     }
 }
@@ -218,14 +305,17 @@ pub fn run() -> Result<()> {
     let engine = Engine::new(volume, move |generation| {
         let _ = ended.send(Event::Ended(generation));
     });
+    let requests = tx.clone();
     let _server = control::serve(move |request, reply| {
-        let _ = tx.send(Event::Request(request, reply));
+        let _ = requests.send(Event::Request(request, reply));
     })?;
     let mut player = Player {
         library,
         engine,
+        events: tx,
         queue: Vec::new(),
         now: None,
+        turn: 0,
         subscribers: Vec::new(),
     };
     loop {

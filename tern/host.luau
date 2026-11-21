@@ -35,7 +35,7 @@ tern.chrome.widget("now-playing", {
 			{ label = "Album", text = tag(status.album, "Unknown album") },
 			{
 				id = "transport",
-				text = if playing then "Playing" else "Paused",
+				text = if playing then "Playing" elseif status.state == "loading" then "Loading" else "Paused",
 				actions = {
 					{ id = "prev", label = "Previous" },
 					{ id = "toggle", label = if playing then "Pause" else "Play" },

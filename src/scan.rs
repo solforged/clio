@@ -35,13 +35,13 @@ pub struct Progress {
 /// What a scan did.
 #[derive(Debug, Default)]
 pub struct Summary {
-    /// Audio files found.
-    pub files: usize,
-    /// Files new to the library.
+    /// Tracks found: audio files, and a server's items.
+    pub tracks: usize,
+    /// Tracks new to the library.
     pub added: usize,
     /// Files read again because they changed.
     pub updated: usize,
-    /// Tracks forgotten because their file is gone.
+    /// Tracks forgotten because their file, or their server's item, is gone.
     pub removed: usize,
     /// Files that could not be read, with the reason.
     pub failed: Vec<(PathBuf, String)>,
@@ -51,8 +51,8 @@ impl Summary {
     /// The summary in a line.
     pub fn line(&self) -> String {
         let mut line = format!(
-            "{} files: {} added, {} updated, {} removed",
-            self.files, self.added, self.updated, self.removed
+            "{} tracks: {} added, {} updated, {} removed",
+            self.tracks, self.added, self.updated, self.removed
         );
         if !self.failed.is_empty() {
             line.push_str(&format!(", {} unreadable", self.failed.len()));
@@ -80,13 +80,13 @@ pub fn scan(
         let root =
             fs::canonicalize(root).with_context(|| format!("cannot scan {}", root.display()))?;
         let files = walk(&root, &mut summary);
-        summary.files += files.len();
+        summary.tracks += files.len();
         found.push((root, files));
     }
     let mut done = 0;
     progress(Progress {
         done,
-        total: summary.files,
+        total: summary.tracks,
     });
     for (root, files) in found {
         let root = root
@@ -120,7 +120,7 @@ pub fn scan(
                 batch.clear();
                 progress(Progress {
                     done,
-                    total: summary.files,
+                    total: summary.tracks,
                 });
             }
         }
@@ -132,7 +132,7 @@ pub fn scan(
         library.add_root(root)?;
         progress(Progress {
             done,
-            total: summary.files,
+            total: summary.tracks,
         });
     }
     Ok(summary)
@@ -229,5 +229,7 @@ fn read(file: &Path, path: &str, mtime: i64, size: i64) -> Result<Scanned> {
         },
         bitrate_kbps: properties.audio_bitrate(),
         sample_rate: properties.sample_rate(),
+        remote_id: None,
+        favorite: None,
     })
 }

@@ -5,7 +5,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::mpsc::{self, Sender},
+    sync::{
+        Arc,
+        mpsc::{self, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -21,6 +24,7 @@ use tern_sdk::{
 
 use crate::{
     control::{self, Loaded, Playback, Request, Status},
+    jellyfin::Jellyfin,
     library::{Album, Artist, Filter, Library, PAGE, Scope, Stats, Track},
     paths,
     scan::{self, Progress, Summary},
@@ -41,6 +45,9 @@ enum Wake {
     Scanning(Progress),
     /// A scan finished.
     Scanned(Result<Summary>),
+    /// The server marked a track as a favorite, or not, or refused: the
+    /// track's id here, and the mark.
+    Marked(i64, bool, Result<()>),
 }
 
 /// Hands [`Wake`]s to the browser's loop from any thread.
@@ -191,6 +198,8 @@ struct App {
     stats: Stats,
     /// The scanned folders.
     roots: Vec<PathBuf>,
+    /// The connected server.
+    server: Option<Arc<Jellyfin>>,
     tab: Tab,
     /// The search text, shared by the tabs.
     query: String,
@@ -223,6 +232,7 @@ impl App {
         let mut app = Self {
             stats: library.stats()?,
             roots: library.roots()?,
+            server: Jellyfin::open(&library)?.map(Arc::new),
             library,
             database,
             mailbox,
@@ -429,7 +439,7 @@ impl App {
     /// while the track plays.
     fn position(&self) -> Duration {
         match &self.playback {
-            Playback::Stopped => Duration::ZERO,
+            Playback::Stopped | Playback::Loading(_) => Duration::ZERO,
             Playback::Paused(now) => Duration::from_millis(now.position_ms),
             Playback::Playing(now) => (Duration::from_millis(now.position_ms)
                 + self.heard.elapsed())
@@ -461,13 +471,30 @@ impl App {
         let Some(track) = self.tracks.current() else {
             return Ok(());
         };
-        self.library.set_favorite(track.id, !track.favorite)?;
+        let (id, favorite) = (track.id, !track.favorite);
+        // A server's track is marked on its server first, on a thread: the
+        // first request of a run waits for the key.
+        if let (Some(remote), Some(server)) = (&track.remote_id, &self.server) {
+            let (remote, server) = (remote.clone(), Arc::clone(server));
+            let mailbox = self.mailbox.clone();
+            thread::spawn(move || {
+                let marked = server.set_favorite(&remote, favorite);
+                mailbox.post(Wake::Marked(id, favorite, marked));
+            });
+            return Ok(());
+        }
+        self.mark(id, favorite)
+    }
+
+    /// Marks track `id` as a favorite in the library, or not.
+    fn mark(&mut self, id: i64, favorite: bool) -> Result<()> {
+        self.library.set_favorite(id, favorite)?;
         self.stats = self.library.stats()?;
         self.reload()
     }
 
-    /// Scans the known folders, or the music folder when there are none, on
-    /// a thread with its own connection.
+    /// Scans the known folders, or the music folder when there are none, and
+    /// the connected server, on a thread with its own connection.
     fn rescan(&mut self) -> Result<()> {
         if self.scan.is_some() {
             return Ok(());
@@ -477,13 +504,21 @@ impl App {
         } else {
             self.roots.clone()
         };
+        // A server connected since the browser opened is found here.
+        if self.server.is_none() {
+            self.server = Jellyfin::open(&self.library)?.map(Arc::new);
+        }
         let (database, mailbox) = (self.database.clone(), self.mailbox.clone());
+        let server = self.server.clone();
         self.scan = Some(Progress { done: 0, total: 0 });
         thread::spawn(move || {
             let summary = Library::open(&database).and_then(|mut library| {
-                scan::scan(&mut library, &roots, |progress| {
-                    mailbox.post(Wake::Scanning(progress))
-                })
+                let mut progress = |progress| mailbox.post(Wake::Scanning(progress));
+                let mut summary = scan::scan(&mut library, &roots, &mut progress)?;
+                if let Some(server) = &server {
+                    server.sync(&mut library, &mut summary, &mut progress)?;
+                }
+                Ok(summary)
             });
             mailbox.post(Wake::Scanned(summary));
         });
@@ -640,6 +675,10 @@ impl App {
                 self.stats = self.library.stats()?;
                 self.reload()?;
             }
+            Wake::Marked(id, favorite, marked) => {
+                marked?;
+                self.mark(id, favorite)?;
+            }
         }
         Ok(())
     }
@@ -691,6 +730,11 @@ impl App {
             ]
         };
         about.extend(self.roots.iter().map(|root| tilde(root)));
+        about.extend(
+            self.server
+                .iter()
+                .map(|server| host(server.url()).to_owned()),
+        );
         let title = ui::text(spans![
             ui::span("Clio").style("title"),
             "   ",
@@ -1093,6 +1137,7 @@ impl App {
                     } else {
                         "Pause (space)"
                     })
+                    .busy(matches!(self.playback, Playback::Loading(_)))
                     .on_click(Msg::Toggle),
             )
             .child(
@@ -1314,6 +1359,11 @@ fn tilde(path: &Path) -> String {
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
     }
+}
+
+/// `url` without its scheme: `https://host` as `host`.
+fn host(url: &str) -> &str {
+    url.split_once("://").map_or(url, |(_, host)| host)
 }
 
 /// Runs the browser in this pane, or prints the library where no terminal

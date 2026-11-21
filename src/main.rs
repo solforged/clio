@@ -1,8 +1,10 @@
 //! clio: a music library in a Tern pane.
 
 mod app;
+mod cache;
 mod control;
 mod daemon;
+mod jellyfin;
 mod library;
 mod paths;
 mod player;
@@ -17,13 +19,16 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 
-use crate::{control::Request, library::Library};
+use crate::{control::Request, jellyfin::Jellyfin, library::Library, scan::Progress};
 
 const USAGE: &str = "\
 usage:
   clio                               browse the library and play it (in a Tern pane)
   clio scan [DIR]...                 scan DIRs into the library (default: the folders
-                                     scanned before, else the music folder)
+                                     scanned before, else the music folder, and the
+                                     connected server)
+  clio jellyfin URL USER COMMAND...  connect a Jellyfin server as USER; COMMAND prints
+                                     the server's API key, and runs when clio needs it
   clio ctl toggle|next|prev|stop|status
                                      control the player; prints its status as JSON
   clio watch                         print the status as JSON at every playback change
@@ -47,6 +52,12 @@ fn run() -> Result<()> {
     match args.as_slice() {
         [] => app::run(),
         ["scan", dirs @ ..] if dirs.iter().all(|dir| !dir.starts_with('-')) => scan(dirs),
+        ["jellyfin", url, user, key_command @ ..] if !key_command.is_empty() => {
+            let library = Library::open(&paths::database()?)?;
+            Jellyfin::connect(&library, url, user, key_command)?;
+            println!("Connected to {url} as {user}; `clio scan` lists its tracks");
+            Ok(())
+        }
         ["ctl", name] => {
             let request =
                 Request::named(name).with_context(|| format!("unknown command {name:?}"))?;
@@ -63,7 +74,8 @@ fn run() -> Result<()> {
     }
 }
 
-/// `clio scan`: scans `dirs` and prints what changed.
+/// `clio scan`: scans `dirs`, or every source without them, and prints what
+/// changed.
 fn scan(dirs: &[&str]) -> Result<()> {
     let mut library = Library::open(&paths::database()?)?;
     let roots: Vec<PathBuf> = if dirs.is_empty() {
@@ -78,11 +90,17 @@ fn scan(dirs: &[&str]) -> Result<()> {
     };
     let mut err = io::stderr().lock();
     let live = err.is_terminal();
-    let summary = scan::scan(&mut library, &roots, |progress| {
+    let mut progress = |progress: Progress| {
         if live {
             let _ = write!(err, "\rScanning {} / {}", progress.done, progress.total);
         }
-    })?;
+    };
+    let mut summary = scan::scan(&mut library, &roots, &mut progress)?;
+    if dirs.is_empty()
+        && let Some(server) = Jellyfin::open(&library)?
+    {
+        server.sync(&mut library, &mut summary, &mut progress)?;
+    }
     if live {
         let _ = write!(err, "\r\x1b[K");
     }
