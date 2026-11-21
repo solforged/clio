@@ -1,0 +1,8 @@
+schema = 1
+id = "clio"
+name = "Clio"
+version = "0.1.0"
+description = "Opens the Clio music library and shows what it plays."
+icon = "wave"
+host = "host.luau"
+window = "window.luau"

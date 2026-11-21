@@ -1,0 +1,537 @@
+//! The library database: scanned tracks with their tags, the scanned roots
+//! and the settings.
+//!
+//! Scanned columns are rewritten by every scan; `favorite` is the user's and
+//! survives them.
+
+use std::{
+    collections::HashMap,
+    fmt::Write as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, types::Value};
+
+/// Rows per page of a listing.
+pub const PAGE: u64 = 100;
+
+/// The schema, version 1.
+const SCHEMA: &str = "
+CREATE TABLE tracks (
+	id           INTEGER PRIMARY KEY,
+	path         TEXT NOT NULL UNIQUE,
+	mtime        INTEGER NOT NULL,
+	size         INTEGER NOT NULL,
+	title        TEXT NOT NULL,
+	artist       TEXT NOT NULL,
+	album        TEXT NOT NULL,
+	album_artist TEXT NOT NULL,
+	genre        TEXT NOT NULL,
+	year         INTEGER,
+	track_no     INTEGER,
+	disc_no      INTEGER,
+	duration_ms  INTEGER NOT NULL,
+	format       TEXT NOT NULL,
+	bitrate_kbps INTEGER,
+	sample_rate  INTEGER,
+	favorite     INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX tracks_by_album
+	ON tracks (album_artist COLLATE NOCASE, album COLLATE NOCASE, disc_no, track_no);
+CREATE TABLE roots (path TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL) WITHOUT ROWID;
+PRAGMA user_version = 1;
+";
+
+/// The columns of a [`Track`], in the order [`track`] reads them.
+const TRACK_COLUMNS: &str = "id, path, title, artist, album, genre, year, track_no, disc_no, \
+                             duration_ms, format, bitrate_kbps, sample_rate, favorite";
+
+/// Library order: by album artist, album, disc and track.
+const TRACK_ORDER: &str = " ORDER BY album_artist COLLATE NOCASE, album COLLATE NOCASE, disc_no, \
+                           track_no, title COLLATE NOCASE, id";
+
+/// One track of the library.
+#[derive(Clone, Debug)]
+pub struct Track {
+    pub id: i64,
+    pub path: String,
+    pub title: String,
+    /// Empty when the file has no artist tag.
+    pub artist: String,
+    /// Empty when the file has no album tag.
+    pub album: String,
+    pub genre: String,
+    pub year: Option<u32>,
+    pub track_no: Option<u32>,
+    pub disc_no: Option<u32>,
+    pub duration_ms: u64,
+    pub format: String,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub favorite: bool,
+}
+
+/// What a scan read from one file.
+#[derive(Debug)]
+pub struct Scanned {
+    pub path: String,
+    pub mtime: i64,
+    pub size: i64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub album_artist: String,
+    pub genre: String,
+    pub year: Option<u32>,
+    pub track_no: Option<u32>,
+    pub disc_no: Option<u32>,
+    pub duration_ms: u64,
+    pub format: &'static str,
+    pub bitrate_kbps: Option<u32>,
+    pub sample_rate: Option<u32>,
+}
+
+/// A file the library already knows, for a scan to compare against.
+#[derive(Clone, Copy, Debug)]
+pub struct Known {
+    pub id: i64,
+    pub mtime: i64,
+    pub size: i64,
+}
+
+/// An album: tracks sharing an album and an album artist.
+#[derive(Clone, Debug)]
+pub struct Album {
+    pub album: String,
+    pub album_artist: String,
+    pub year: Option<u32>,
+    pub tracks: u64,
+    pub duration_ms: u64,
+}
+
+/// An album artist.
+#[derive(Clone, Debug)]
+pub struct Artist {
+    pub name: String,
+    pub albums: u64,
+    pub tracks: u64,
+    pub duration_ms: u64,
+}
+
+/// The library's totals.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub tracks: u64,
+    pub albums: u64,
+    pub artists: u64,
+    pub favorites: u64,
+    pub duration_ms: u64,
+}
+
+/// A part of the library the tracks listing is narrowed to.
+#[derive(Clone, Debug)]
+pub enum Scope {
+    /// One album.
+    Album { album: String, album_artist: String },
+    /// Everything by one album artist.
+    Artist(String),
+}
+
+/// Which tracks a listing shows.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Filter<'a> {
+    /// Words to find in the title, artist or album; blank matches all.
+    pub query: &'a str,
+    /// Only favorites.
+    pub favorites: bool,
+    /// Only this album or artist.
+    pub scope: Option<&'a Scope>,
+}
+
+/// A connection to the library database.
+pub struct Library {
+    conn: Connection,
+}
+
+impl Library {
+    /// Opens the database at `path`, creating it when missing.
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn =
+            Connection::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        // The browser reads while a scan writes from its own connection.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        match version {
+            0 => conn.execute_batch(&format!("BEGIN;{SCHEMA}COMMIT;"))?,
+            1 => {}
+            newer => anyhow::bail!(
+                "{} has schema version {newer}; this clio reads version 1",
+                path.display()
+            ),
+        }
+        Ok(Self { conn })
+    }
+
+    /// The library's totals.
+    pub fn stats(&self) -> Result<Stats> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*),
+			        (SELECT COUNT(*) FROM (SELECT 1 FROM tracks WHERE album <> ''
+			                               GROUP BY album, album_artist)),
+			        COUNT(DISTINCT NULLIF(album_artist, '')),
+			        COALESCE(SUM(favorite), 0),
+			        COALESCE(SUM(duration_ms), 0)
+			 FROM tracks",
+            [],
+            |row| {
+                Ok(Stats {
+                    tracks: count(row, 0)?,
+                    albums: count(row, 1)?,
+                    artists: count(row, 2)?,
+                    favorites: count(row, 3)?,
+                    duration_ms: count(row, 4)?,
+                })
+            },
+        )?)
+    }
+
+    /// Page `page` (from 0) of the tracks `filter` keeps, in library order.
+    pub fn tracks(&self, filter: &Filter, page: u64) -> Result<Vec<Track>> {
+        let mut sql = format!("SELECT {TRACK_COLUMNS} FROM tracks");
+        let mut args = Vec::new();
+        track_filter(filter, &mut sql, &mut args);
+        sql.push_str(TRACK_ORDER);
+        limit(page, &mut sql, &mut args);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), track)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many tracks `filter` keeps.
+    pub fn count_tracks(&self, filter: &Filter) -> Result<u64> {
+        let mut sql = String::from("SELECT COUNT(*) FROM tracks");
+        let mut args = Vec::new();
+        track_filter(filter, &mut sql, &mut args);
+        Ok(self
+            .conn
+            .prepare_cached(&sql)?
+            .query_row(params_from_iter(args), |row| count(row, 0))?)
+    }
+
+    /// The id of every track `filter` keeps, in library order: a play queue.
+    pub fn track_ids(&self, filter: &Filter) -> Result<Vec<i64>> {
+        let mut sql = String::from("SELECT id FROM tracks");
+        let mut args = Vec::new();
+        track_filter(filter, &mut sql, &mut args);
+        sql.push_str(TRACK_ORDER);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The track with `id`, if the library still has it.
+    pub fn track(&self, id: i64) -> Result<Option<Track>> {
+        Ok(self
+            .conn
+            .prepare_cached(&format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE id = ?1"))?
+            .query_row([id], track)
+            .optional()?)
+    }
+
+    /// Page `page` (from 0) of the albums whose name or artist holds `query`.
+    pub fn albums(&self, query: &str, page: u64) -> Result<Vec<Album>> {
+        let mut sql = String::from(
+            "SELECT album, album_artist, MIN(year), COUNT(*), SUM(duration_ms) FROM tracks",
+        );
+        let mut args = Vec::new();
+        album_filter(query, &mut sql, &mut args);
+        sql.push_str(
+			" GROUP BY album, album_artist ORDER BY album_artist COLLATE NOCASE, album COLLATE NOCASE",
+		);
+        limit(page, &mut sql, &mut args);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), |row| {
+            Ok(Album {
+                album: row.get(0)?,
+                album_artist: row.get(1)?,
+                year: row.get(2)?,
+                tracks: count(row, 3)?,
+                duration_ms: count(row, 4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many albums' name or artist holds `query`.
+    pub fn count_albums(&self, query: &str) -> Result<u64> {
+        let mut sql = String::from("SELECT COUNT(*) FROM (SELECT 1 FROM tracks");
+        let mut args = Vec::new();
+        album_filter(query, &mut sql, &mut args);
+        sql.push_str(" GROUP BY album, album_artist)");
+        Ok(self
+            .conn
+            .prepare_cached(&sql)?
+            .query_row(params_from_iter(args), |row| count(row, 0))?)
+    }
+
+    /// Page `page` (from 0) of the album artists whose name holds `query`.
+    pub fn artists(&self, query: &str, page: u64) -> Result<Vec<Artist>> {
+        let mut sql = String::from(
+            "SELECT album_artist, COUNT(DISTINCT NULLIF(album, '')), COUNT(*), SUM(duration_ms) FROM \
+			 tracks",
+        );
+        let mut args = Vec::new();
+        artist_filter(query, &mut sql, &mut args);
+        sql.push_str(" GROUP BY album_artist ORDER BY album_artist COLLATE NOCASE");
+        limit(page, &mut sql, &mut args);
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args), |row| {
+            Ok(Artist {
+                name: row.get(0)?,
+                albums: count(row, 1)?,
+                tracks: count(row, 2)?,
+                duration_ms: count(row, 3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// How many album artists' name holds `query`.
+    pub fn count_artists(&self, query: &str) -> Result<u64> {
+        let mut sql = String::from("SELECT COUNT(DISTINCT album_artist) FROM tracks");
+        let mut args = Vec::new();
+        artist_filter(query, &mut sql, &mut args);
+        Ok(self
+            .conn
+            .prepare_cached(&sql)?
+            .query_row(params_from_iter(args), |row| count(row, 0))?)
+    }
+
+    /// Marks track `id` as a favorite, or not.
+    pub fn set_favorite(&self, id: i64, favorite: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tracks SET favorite = ?2 WHERE id = ?1",
+            params![id, favorite],
+        )?;
+        Ok(())
+    }
+
+    /// The setting stored under `key`.
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Stores `value` under `key`.
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2)
+			 ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            [key, value],
+        )?;
+        Ok(())
+    }
+
+    /// The folders scanned so far.
+    pub fn roots(&self) -> Result<Vec<PathBuf>> {
+        let mut stmt = self.conn.prepare("SELECT path FROM roots ORDER BY path")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Remembers `root` as a scanned folder.
+    pub fn add_root(&self, root: &str) -> Result<()> {
+        self.conn
+            .execute("INSERT OR IGNORE INTO roots (path) VALUES (?1)", [root])?;
+        Ok(())
+    }
+
+    /// The files the library has under `root`, by path.
+    pub fn known(&self, root: &str) -> Result<HashMap<String, Known>> {
+        // A prefix comparison, not LIKE: a folder name may hold `%` or `_`.
+        let prefix = format!("{root}{}", std::path::MAIN_SEPARATOR);
+        let mut stmt = self.conn.prepare(
+            "SELECT path, id, mtime, size FROM tracks WHERE substr(path, 1, length(?1)) = ?1",
+        )?;
+        let rows = stmt.query_map([prefix], |row| {
+            Ok((
+                row.get(0)?,
+                Known {
+                    id: row.get(1)?,
+                    mtime: row.get(2)?,
+                    size: row.get(3)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Writes a batch of scanned files in one transaction: new paths are added,
+    /// known ones get their scanned columns replaced.
+    pub fn store(&mut self, batch: &[Scanned]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+				"INSERT INTO tracks (path, mtime, size, title, artist, album, album_artist, genre, year,
+				                     track_no, disc_no, duration_ms, format, bitrate_kbps, sample_rate)
+				 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+				 ON CONFLICT (path) DO UPDATE SET
+					mtime = excluded.mtime, size = excluded.size, title = excluded.title,
+					artist = excluded.artist, album = excluded.album,
+					album_artist = excluded.album_artist, genre = excluded.genre, year = excluded.year,
+					track_no = excluded.track_no, disc_no = excluded.disc_no,
+					duration_ms = excluded.duration_ms, format = excluded.format,
+					bitrate_kbps = excluded.bitrate_kbps, sample_rate = excluded.sample_rate",
+			)?;
+            for s in batch {
+                stmt.execute(params![
+                    s.path,
+                    s.mtime,
+                    s.size,
+                    s.title,
+                    s.artist,
+                    s.album,
+                    s.album_artist,
+                    s.genre,
+                    s.year,
+                    s.track_no,
+                    s.disc_no,
+                    i64::try_from(s.duration_ms)?,
+                    s.format,
+                    s.bitrate_kbps,
+                    s.sample_rate,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Forgets the tracks `ids`: their files are gone.
+    pub fn forget(&mut self, ids: &[i64]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached("DELETE FROM tracks WHERE id = ?1")?;
+            for id in ids {
+                stmt.execute([id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+/// A non-negative integer column.
+fn count(row: &Row, at: usize) -> rusqlite::Result<u64> {
+    let n: i64 = row.get(at)?;
+    Ok(n.max(0).cast_unsigned())
+}
+
+/// A [`Track`] from a row of [`TRACK_COLUMNS`].
+fn track(row: &Row) -> rusqlite::Result<Track> {
+    Ok(Track {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        title: row.get(2)?,
+        artist: row.get(3)?,
+        album: row.get(4)?,
+        genre: row.get(5)?,
+        year: row.get(6)?,
+        track_no: row.get(7)?,
+        disc_no: row.get(8)?,
+        duration_ms: count(row, 9)?,
+        format: row.get(10)?,
+        bitrate_kbps: row.get(11)?,
+        sample_rate: row.get(12)?,
+        favorite: row.get(13)?,
+    })
+}
+
+/// The LIKE pattern that finds `query` anywhere, or `None` for a blank query.
+fn pattern(query: &str) -> Option<Value> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let mut like = String::with_capacity(query.len() + 2);
+    like.push('%');
+    for c in query.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            like.push('\\');
+        }
+        like.push(c);
+    }
+    like.push('%');
+    Some(Value::Text(like))
+}
+
+/// Appends the WHERE clause of `filter` and its arguments.
+fn track_filter(filter: &Filter, sql: &mut String, args: &mut Vec<Value>) {
+    sql.push_str(" WHERE 1");
+    if let Some(like) = pattern(filter.query) {
+        args.push(like);
+        let n = args.len();
+        let _ = write!(
+            sql,
+            " AND (title LIKE ?{n} ESCAPE '\\' OR artist LIKE ?{n} ESCAPE '\\' OR album LIKE ?{n} \
+			 ESCAPE '\\')"
+        );
+    }
+    if filter.favorites {
+        sql.push_str(" AND favorite");
+    }
+    match filter.scope {
+        Some(Scope::Album {
+            album,
+            album_artist,
+        }) => {
+            args.push(Value::Text(album.clone()));
+            args.push(Value::Text(album_artist.clone()));
+            let n = args.len();
+            let _ = write!(sql, " AND album = ?{} AND album_artist = ?{n}", n - 1);
+        }
+        Some(Scope::Artist(name)) => {
+            args.push(Value::Text(name.clone()));
+            let _ = write!(sql, " AND album_artist = ?{}", args.len());
+        }
+        None => {}
+    }
+}
+
+/// Appends the WHERE clause of an albums listing and its arguments.
+fn album_filter(query: &str, sql: &mut String, args: &mut Vec<Value>) {
+    sql.push_str(" WHERE album <> ''");
+    if let Some(like) = pattern(query) {
+        args.push(like);
+        let n = args.len();
+        let _ = write!(
+            sql,
+            " AND (album LIKE ?{n} ESCAPE '\\' OR album_artist LIKE ?{n} ESCAPE '\\')"
+        );
+    }
+}
+
+/// Appends the WHERE clause of an artists listing and its arguments.
+fn artist_filter(query: &str, sql: &mut String, args: &mut Vec<Value>) {
+    sql.push_str(" WHERE album_artist <> ''");
+    if let Some(like) = pattern(query) {
+        args.push(like);
+        let _ = write!(sql, " AND album_artist LIKE ?{} ESCAPE '\\'", args.len());
+    }
+}
+
+/// Appends the LIMIT clause of page `page` and its arguments.
+fn limit(page: u64, sql: &mut String, args: &mut Vec<Value>) {
+    args.push(Value::Integer(PAGE.cast_signed()));
+    args.push(Value::Integer(page.saturating_mul(PAGE).cast_signed()));
+    let n = args.len();
+    let _ = write!(sql, " LIMIT ?{} OFFSET ?{n}", n - 1);
+}

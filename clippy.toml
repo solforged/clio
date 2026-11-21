@@ -1,0 +1,6 @@
+# Clippy template: copy into a project's root, next to Cargo.toml, and commit
+# it. Lint levels go in Cargo.toml (see lints.toml); this file only configures
+# lints. Clippy uses the first clippy.toml in the package's directory or a parent.
+
+# dbg_macro skips #[test] functions and #[cfg(test)] modules.
+allow-dbg-in-tests = true

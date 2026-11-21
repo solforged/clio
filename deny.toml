@@ -1,0 +1,44 @@
+# cargo-deny template: copy into a project's root and commit it. Sections and
+# keys left out keep cargo-deny's defaults; `cargo deny init` lists them all.
+#
+# Advisories keep the defaults: RustSec vulnerabilities fail the check, as do
+# unmaintained and unsound crates the project depends on directly, and yanked
+# versions warn.
+
+[licenses]
+# Permissive licenses common on crates.io. A dependency under any other license
+# fails the check: add the license here, or as an exception for that crate.
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "MIT",
+    # Not in the template: rodio's Symphonia decoders and option-ext (through
+    # dirs) are MPL-2.0, which binds changes to their files, not to clio's.
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+# The list covers more than one project uses; don't report the unused entries.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Workspace crates with `publish = false` need no license of their own.
+ignore = true
+
+[bans]
+# Two versions of one crate build twice: report them, but don't fail.
+multiple-versions = "warn"
+# A `*` version requirement fails the check, except on path dependencies
+# between workspace crates.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Crates only from crates.io: other registries and Git repositories fail the
+# check until listed in allow-registry or allow-git.
+unknown-registry = "deny"
+unknown-git = "deny"

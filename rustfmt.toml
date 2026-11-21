@@ -1,0 +1,10 @@
+# rustfmt template: copy into a project's root and commit it. Every setting
+# here is stable; rustfmt's defaults cover the rest.
+
+# The 2024 style even for crates on an older edition, and for files formatted
+# outside Cargo, which rustfmt otherwise gives the 2015 style.
+style_edition = "2024"
+# `Point { x: x }` becomes `Point { x }`.
+use_field_init_shorthand = true
+# `try!(expr)` becomes `expr?`.
+use_try_shorthand = true

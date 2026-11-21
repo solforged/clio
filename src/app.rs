@@ -1,0 +1,1499 @@
+//! The library browser: a TSP screen surface over the library and the
+//! player. One page: a head row, the totals, a tab per listing, a search
+//! bar, and the listing beside the selected row's details; the transport
+//! and the key legend sit in the dock.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Sender},
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use tern_sdk::{
+    Font, Input, Key, Options, Session, SurfaceOptions, Waker, nodes, spans,
+    ui::{
+        self, Bound, Column, Extent, Node, SliderValue, TableRow, Text, TextAlign, TextCell, Tone,
+        View,
+    },
+};
+
+use crate::{
+    control::{self, Request},
+    library::{Album, Artist, Filter, Library, PAGE, Scope, Stats, Track},
+    paths,
+    player::Engine,
+    scan::{self, Progress, Summary},
+};
+
+/// The search field's node id: region `main`, row `bar`, key `search`.
+const SEARCH: &str = "main.bar.search";
+
+/// The setting holding the volume, in percent.
+const VOLUME: &str = "volume";
+
+/// How far ← and → seek.
+const SEEK_STEP: Duration = Duration::from_secs(10);
+
+/// Past this position, "previous" restarts the track instead.
+const RESTART_AFTER: Duration = Duration::from_secs(3);
+
+/// What reaches the browser from other threads.
+enum Wake {
+    /// A request on the control socket, and where its status lines go.
+    Control(Request, Sender<String>),
+    /// The file loaded at this engine generation played to its end.
+    Ended(u64),
+    /// A scan got this far.
+    Scanning(Progress),
+    /// A scan finished.
+    Scanned(Result<Summary>),
+}
+
+/// Hands [`Wake`]s to the browser's loop from any thread.
+#[derive(Clone)]
+struct Mailbox {
+    tx: Sender<Wake>,
+    waker: Waker,
+}
+
+impl Mailbox {
+    /// Queues `wake` and interrupts the loop's wait for input.
+    fn post(&self, wake: Wake) {
+        if self.tx.send(wake).is_ok() {
+            self.waker.wake();
+        }
+    }
+}
+
+/// What the view's handlers report.
+#[derive(Clone, Debug)]
+enum Msg {
+    /// A tab was picked.
+    Tab(String),
+    /// A row was clicked.
+    Select(String),
+    /// A row was double-clicked.
+    Open(String),
+    /// The pager turned to this page, counted from 1.
+    Turn(u64),
+    /// The selected row's play button.
+    Play,
+    /// The selected album's or artist's "Show tracks".
+    Show,
+    /// The selected track's favorite toggle.
+    Favorite,
+    /// The All / Favorites filter.
+    Favorites(bool),
+    /// The scope chip: back to the whole library.
+    Unscope,
+    /// A click in the search field.
+    Search,
+    /// The search field's clear button.
+    ClearSearch,
+    /// The Rescan button.
+    Rescan,
+    /// The transport's buttons.
+    Toggle,
+    Next,
+    Prev,
+    /// The transport's slider, in milliseconds.
+    Seek(f64),
+}
+
+/// A listing of the library, one per tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tab {
+    Tracks,
+    Albums,
+    Artists,
+}
+
+impl Tab {
+    const ALL: [Self; 3] = [Self::Tracks, Self::Albums, Self::Artists];
+
+    /// The tab id.
+    const fn id(self) -> &'static str {
+        match self {
+            Self::Tracks => "tracks",
+            Self::Albums => "albums",
+            Self::Artists => "artists",
+        }
+    }
+
+    /// What its rows are, plural.
+    const fn noun(self) -> &'static str {
+        self.id()
+    }
+
+    /// The next tab, or the previous one with `back`, wrapping around.
+    fn turn(self, back: bool) -> Self {
+        let at = Self::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Self::ALL[(at + if back { Self::ALL.len() - 1 } else { 1 }) % Self::ALL.len()]
+    }
+}
+
+/// One page of a listing and the row selected in it.
+struct Listing<T> {
+    /// The rows of page `page`.
+    rows: Vec<T>,
+    /// Rows on all pages.
+    total: u64,
+    /// The page shown, from 0.
+    page: u64,
+    /// The selected row of `rows`.
+    selected: usize,
+}
+
+impl<T> Default for Listing<T> {
+    fn default() -> Self {
+        Self {
+            rows: Vec::new(),
+            total: 0,
+            page: 0,
+            selected: 0,
+        }
+    }
+}
+
+impl<T> Listing<T> {
+    /// The selected row.
+    fn current(&self) -> Option<&T> {
+        self.rows.get(self.selected)
+    }
+
+    /// The page a listing of `total` rows shows when asked for this one.
+    fn clamp(&mut self, total: u64) -> u64 {
+        self.total = total;
+        self.page = self.page.min(total.div_ceil(PAGE).saturating_sub(1));
+        self.page
+    }
+
+    /// Shows `rows`, keeping the selection in range.
+    fn show(&mut self, rows: Vec<T>) {
+        self.selected = self.selected.min(rows.len().saturating_sub(1));
+        self.rows = rows;
+    }
+
+    /// Back to the first row of the first page.
+    const fn rewind(&mut self) {
+        self.page = 0;
+        self.selected = 0;
+    }
+}
+
+/// The track that is loaded, and where it sits in the queue.
+struct Now {
+    index: usize,
+    track: Track,
+}
+
+/// The line at the end of the legend: the last thing that happened.
+#[derive(Default)]
+struct Note {
+    text: String,
+    error: bool,
+}
+
+/// The browser's state.
+struct App {
+    library: Library,
+    /// The database path, for a scan's own connection.
+    database: PathBuf,
+    mailbox: Mailbox,
+    engine: Engine,
+    stats: Stats,
+    /// The scanned folders.
+    roots: Vec<PathBuf>,
+    tab: Tab,
+    /// The search text, shared by the tabs.
+    query: String,
+    /// Whether keys go to the search field.
+    searching: bool,
+    /// The Tracks tab shows favorites only.
+    favorites: bool,
+    /// The album or artist the Tracks tab is narrowed to.
+    scope: Option<Scope>,
+    tracks: Listing<Track>,
+    albums: Listing<Album>,
+    artists: Listing<Artist>,
+    /// The ids of the tracks to play, in order.
+    queue: Vec<i64>,
+    now: Option<Now>,
+    /// How far the running scan is.
+    scan: Option<Progress>,
+    note: Note,
+    /// Who gets a status line after every playback change.
+    subscribers: Vec<Sender<String>>,
+    /// The playback state the subscribers heard last: the track and whether
+    /// it is paused.
+    published: Option<(i64, bool)>,
+}
+
+/// Whether a key changed anything.
+enum Handled {
+    Yes,
+    No,
+    Quit,
+}
+
+impl App {
+    fn new(library: Library, database: PathBuf, mailbox: Mailbox) -> Result<Self> {
+        let volume = library
+            .setting(VOLUME)?
+            .and_then(|v| v.parse::<u8>().ok())
+            .map_or(1.0, |percent| f32::from(percent.min(100)) / 100.0);
+        let ended = mailbox.clone();
+        let mut app = Self {
+            engine: Engine::new(volume, move |generation| {
+                ended.post(Wake::Ended(generation))
+            }),
+            stats: library.stats()?,
+            roots: library.roots()?,
+            library,
+            database,
+            mailbox,
+            tab: Tab::Tracks,
+            query: String::new(),
+            searching: false,
+            favorites: false,
+            scope: None,
+            tracks: Listing::default(),
+            albums: Listing::default(),
+            artists: Listing::default(),
+            queue: Vec::new(),
+            now: None,
+            scan: None,
+            note: Note::default(),
+            subscribers: Vec::new(),
+            published: None,
+        };
+        app.reload()?;
+        Ok(app)
+    }
+
+    /// Which tracks the Tracks tab lists.
+    fn filter(&self) -> Filter<'_> {
+        Filter {
+            query: &self.query,
+            favorites: self.favorites,
+            scope: self.scope.as_ref(),
+        }
+    }
+
+    /// Reads the shown tab's page again.
+    fn reload(&mut self) -> Result<()> {
+        match self.tab {
+            Tab::Tracks => {
+                let total = self.library.count_tracks(&self.filter())?;
+                let page = self.tracks.clamp(total);
+                let rows = self.library.tracks(&self.filter(), page)?;
+                self.tracks.show(rows);
+            }
+            Tab::Albums => {
+                let total = self.library.count_albums(&self.query)?;
+                let page = self.albums.clamp(total);
+                self.albums.show(self.library.albums(&self.query, page)?);
+            }
+            Tab::Artists => {
+                let total = self.library.count_artists(&self.query)?;
+                let page = self.artists.clamp(total);
+                self.artists.show(self.library.artists(&self.query, page)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Where the shown tab's listing is: its page, its page count, the
+    /// selected row and the rows on the page.
+    fn place(&self) -> (u64, u64, usize, usize) {
+        fn of<T>(l: &Listing<T>) -> (u64, u64, usize, usize) {
+            (l.page, l.total.div_ceil(PAGE), l.selected, l.rows.len())
+        }
+        match self.tab {
+            Tab::Tracks => of(&self.tracks),
+            Tab::Albums => of(&self.albums),
+            Tab::Artists => of(&self.artists),
+        }
+    }
+
+    /// Puts the shown tab's listing on `page` with row `selected` selected.
+    const fn go(&mut self, page: u64, selected: usize) {
+        let (at, row) = match self.tab {
+            Tab::Tracks => (&mut self.tracks.page, &mut self.tracks.selected),
+            Tab::Albums => (&mut self.albums.page, &mut self.albums.selected),
+            Tab::Artists => (&mut self.artists.page, &mut self.artists.selected),
+        };
+        *at = page;
+        *row = selected;
+    }
+
+    /// Moves the selection by `by` rows, onto the neighboring page at an end.
+    fn step(&mut self, by: isize) -> Result<()> {
+        let (page, pages, selected, rows) = self.place();
+        match selected.checked_add_signed(by) {
+            Some(at) if at < rows => self.go(page, at),
+            Some(_) if page + 1 < pages => {
+                self.go(page + 1, 0);
+                self.reload()?;
+            }
+            // `reload` brings the selection back to the page's last row.
+            None if page > 0 => {
+                self.go(page - 1, usize::MAX);
+                self.reload()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Shows page `to` (from 0) of the shown tab, if it has one.
+    fn turn(&mut self, to: u64) -> Result<()> {
+        let (page, pages, ..) = self.place();
+        if to < pages && to != page {
+            self.go(to, 0);
+            self.reload()?;
+        }
+        Ok(())
+    }
+
+    /// Selects row `id` (its place on the page) of the shown tab.
+    fn select(&mut self, id: &str) {
+        let (page, _, _, rows) = self.place();
+        if let Ok(at) = id.parse::<usize>()
+            && at < rows
+        {
+            self.go(page, at);
+        }
+    }
+
+    /// Shows `tab`.
+    fn show(&mut self, tab: Tab) -> Result<()> {
+        self.tab = tab;
+        self.reload()
+    }
+
+    /// The search text changed: every tab starts over.
+    fn searched(&mut self) -> Result<()> {
+        self.tracks.rewind();
+        self.albums.rewind();
+        self.artists.rewind();
+        self.reload()
+    }
+
+    /// The album or artist selected in the shown tab.
+    fn selected_scope(&self) -> Option<Scope> {
+        match self.tab {
+            Tab::Tracks => None,
+            Tab::Albums => self.albums.current().map(|a| Scope::Album {
+                album: a.album.clone(),
+                album_artist: a.album_artist.clone(),
+            }),
+            Tab::Artists => self
+                .artists
+                .current()
+                .map(|a| Scope::Artist(a.name.clone())),
+        }
+    }
+
+    /// Enter on the selected row: plays a track, shows the tracks of an album
+    /// or an artist.
+    fn open(&mut self) -> Result<()> {
+        let Some(scope) = self.selected_scope() else {
+            return self.play();
+        };
+        self.scope = Some(scope);
+        self.favorites = false;
+        self.query.clear();
+        self.tracks.rewind();
+        self.show(Tab::Tracks)
+    }
+
+    /// Plays the selected row: the listed tracks from the selected one, or
+    /// the selected album or artist from its first track.
+    fn play(&mut self) -> Result<()> {
+        let (queue, index) = match self.selected_scope() {
+            Some(scope) => (
+                self.library.track_ids(&Filter {
+                    scope: Some(&scope),
+                    ..Filter::default()
+                })?,
+                0,
+            ),
+            None => {
+                let index = self.tracks.page * PAGE + self.tracks.selected as u64;
+                (
+                    self.library.track_ids(&self.filter())?,
+                    usize::try_from(index)?,
+                )
+            }
+        };
+        self.queue = queue;
+        self.start(index)
+    }
+
+    /// Plays the queue from `index`, skipping what cannot be played.
+    fn start(&mut self, index: usize) -> Result<()> {
+        for index in index..self.queue.len() {
+            let Some(track) = self.library.track(self.queue[index])? else {
+                continue;
+            };
+            match self.engine.load(Path::new(&track.path)) {
+                Ok(()) => {
+                    self.now = Some(Now { index, track });
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.note = Note {
+                        text: format!("{e:#}"),
+                        error: true,
+                    }
+                }
+            }
+        }
+        self.engine.stop();
+        self.now = None;
+        Ok(())
+    }
+
+    /// Plays the next track of the queue; after the last one playback stops.
+    fn next(&mut self) -> Result<()> {
+        match &self.now {
+            Some(now) => self.start(now.index + 1),
+            None => Ok(()),
+        }
+    }
+
+    /// Restarts the track, or plays the previous one when it has just begun.
+    fn prev(&mut self) -> Result<()> {
+        match &self.now {
+            Some(now) if now.index > 0 && self.engine.position() < RESTART_AFTER => {
+                self.start(now.index - 1)
+            }
+            Some(_) => self.engine.seek(Duration::ZERO),
+            None => Ok(()),
+        }
+    }
+
+    /// Seeks by `by` forward, or back with `back`, within the track.
+    fn seek_by(&self, by: Duration, back: bool) -> Result<()> {
+        let Some(now) = &self.now else {
+            return Ok(());
+        };
+        let position = self.engine.position();
+        let to = if back {
+            position.saturating_sub(by)
+        } else {
+            (position + by).min(Duration::from_millis(now.track.duration_ms))
+        };
+        self.engine.seek(to)
+    }
+
+    /// Changes the volume by `by` percent and remembers it.
+    fn turn_volume(&mut self, by: i8) -> Result<()> {
+        let percent = (volume_percent(&self.engine) + i16::from(by)).clamp(0, 100);
+        self.engine.set_volume(f32::from(percent) / 100.0);
+        self.library.set_setting(VOLUME, &percent.to_string())
+    }
+
+    /// Flips the selected track's favorite mark.
+    fn favorite(&mut self) -> Result<()> {
+        if self.tab != Tab::Tracks {
+            return Ok(());
+        }
+        let Some(track) = self.tracks.current() else {
+            return Ok(());
+        };
+        self.library.set_favorite(track.id, !track.favorite)?;
+        self.stats = self.library.stats()?;
+        self.reload()
+    }
+
+    /// Scans the known folders, or the music folder when there are none, on
+    /// a thread with its own connection.
+    fn rescan(&mut self) -> Result<()> {
+        if self.scan.is_some() {
+            return Ok(());
+        }
+        let roots = if self.roots.is_empty() {
+            vec![paths::default_root()?]
+        } else {
+            self.roots.clone()
+        };
+        let (database, mailbox) = (self.database.clone(), self.mailbox.clone());
+        self.scan = Some(Progress { done: 0, total: 0 });
+        thread::spawn(move || {
+            let summary = Library::open(&database).and_then(|mut library| {
+                scan::scan(&mut library, &roots, |progress| {
+                    mailbox.post(Wake::Scanning(progress))
+                })
+            });
+            mailbox.post(Wake::Scanned(summary));
+        });
+        Ok(())
+    }
+
+    /// Applies a message from the view.
+    fn update(&mut self, msg: Msg) -> Result<()> {
+        match msg {
+            Msg::Tab(id) => match Tab::ALL.into_iter().find(|t| t.id() == id) {
+                Some(tab) => self.show(tab),
+                None => Ok(()),
+            },
+            Msg::Select(id) => {
+                self.select(&id);
+                Ok(())
+            }
+            Msg::Open(id) => {
+                self.select(&id);
+                self.open()
+            }
+            Msg::Turn(page) => self.turn(page.saturating_sub(1)),
+            Msg::Play => self.play(),
+            Msg::Show => self.open(),
+            Msg::Favorite => self.favorite(),
+            Msg::Favorites(only) => {
+                self.favorites = only;
+                self.tracks.rewind();
+                self.reload()
+            }
+            Msg::Unscope => {
+                self.scope = None;
+                self.tracks.rewind();
+                self.reload()
+            }
+            Msg::Search => {
+                self.searching = true;
+                Ok(())
+            }
+            Msg::ClearSearch => {
+                self.query.clear();
+                self.searched()
+            }
+            Msg::Rescan => self.rescan(),
+            Msg::Toggle => {
+                self.engine.toggle();
+                Ok(())
+            }
+            Msg::Next => self.next(),
+            Msg::Prev => self.prev(),
+            Msg::Seek(ms) => self
+                .engine
+                .seek(Duration::from_secs_f64(ms.max(0.0) / 1000.0)),
+        }
+    }
+
+    /// Applies a key.
+    fn key(&mut self, key: &Key) -> Result<Handled> {
+        if key.is("ctrl+c") {
+            return Ok(Handled::Quit);
+        }
+        // An empty library shows no listing to move in or search.
+        if self.stats.tracks == 0 {
+            return Ok(match key.typed() {
+                Some("q") => Handled::Quit,
+                Some("r") => {
+                    self.rescan()?;
+                    Handled::Yes
+                }
+                _ => Handled::No,
+            });
+        }
+        if self.searching {
+            return self.search_key(key);
+        }
+        match key.name.as_str() {
+            "escape" if self.scope.is_some() => self.update(Msg::Unscope)?,
+            "escape" if !self.query.is_empty() => self.update(Msg::ClearSearch)?,
+            "tab" => self.show(self.tab.turn(key.shift))?,
+            "up" => self.step(-1)?,
+            "down" => self.step(1)?,
+            "pageup" => self.turn(self.place().0.saturating_sub(1))?,
+            "pagedown" => self.turn(self.place().0 + 1)?,
+            "enter" => self.open()?,
+            "left" => self.seek_by(SEEK_STEP, true)?,
+            "right" => self.seek_by(SEEK_STEP, false)?,
+            _ => match key.typed() {
+                Some("q") => return Ok(Handled::Quit),
+                Some("/") => self.searching = true,
+                Some("k") => self.step(-1)?,
+                Some("j") => self.step(1)?,
+                Some("p") => self.play()?,
+                Some(" ") => self.engine.toggle(),
+                Some("n") => self.next()?,
+                Some("b") => self.prev()?,
+                Some("f") => self.favorite()?,
+                Some("F") => {
+                    self.favorites = !self.favorites;
+                    self.tracks.rewind();
+                    self.show(Tab::Tracks)?;
+                }
+                Some("r") => self.rescan()?,
+                Some("-") => self.turn_volume(-5)?,
+                Some("=" | "+") => self.turn_volume(5)?,
+                _ => return Ok(Handled::No),
+            },
+        }
+        Ok(Handled::Yes)
+    }
+
+    /// Applies a key while the search field has the keys.
+    fn search_key(&mut self, key: &Key) -> Result<Handled> {
+        match key.name.as_str() {
+            "escape" | "enter" => self.searching = false,
+            "tab" => self.show(self.tab.turn(key.shift))?,
+            "up" => self.step(-1)?,
+            "down" => self.step(1)?,
+            "backspace" => {
+                if self.query.pop().is_none() {
+                    return Ok(Handled::No);
+                }
+                self.searched()?;
+            }
+            "paste" => {
+                self.query.push_str(key.text.as_deref().unwrap_or_default());
+                self.searched()?;
+            }
+            _ if key.is("ctrl+u") => {
+                self.query.clear();
+                self.searched()?;
+            }
+            _ => match key.typed() {
+                Some(text) => {
+                    self.query.push_str(text);
+                    self.searched()?;
+                }
+                None => return Ok(Handled::No),
+            },
+        }
+        Ok(Handled::Yes)
+    }
+
+    /// Applies what another thread reported.
+    fn wake(&mut self, wake: Wake) -> Result<()> {
+        match wake {
+            Wake::Control(request, reply) => {
+                match request {
+                    Request::Toggle => self.engine.toggle(),
+                    Request::Next => self.next()?,
+                    Request::Prev => self.prev()?,
+                    Request::Status | Request::Subscribe => {}
+                }
+                let heard = reply.send(self.status()).is_ok();
+                if heard && matches!(request, Request::Subscribe) {
+                    self.subscribers.push(reply);
+                }
+            }
+            // A report about a file that was replaced since is stale.
+            Wake::Ended(generation) if generation == self.engine.generation() => self.next()?,
+            Wake::Ended(_) => {}
+            Wake::Scanning(progress) => self.scan = Some(progress),
+            Wake::Scanned(summary) => {
+                self.scan = None;
+                let summary = summary?;
+                self.note = Note {
+                    text: format!("Scanned {}", summary.line()),
+                    error: false,
+                };
+                self.roots = self.library.roots()?;
+                self.stats = self.library.stats()?;
+                self.reload()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Shows `result`'s error, if any, in the legend.
+    fn report(&mut self, result: Result<()>) {
+        if let Err(e) = result {
+            self.note = Note {
+                text: format!("{e:#}"),
+                error: true,
+            };
+        }
+    }
+
+    /// The playback status as a JSON line.
+    fn status(&self) -> String {
+        match &self.now {
+			Some(now) => serde_json::json!({
+				"state": if self.engine.paused() { "paused" } else { "playing" },
+				"title": now.track.title,
+				"artist": now.track.artist,
+				"album": now.track.album,
+				"position_ms": u64::try_from(self.engine.position().as_millis()).unwrap_or(u64::MAX),
+				"duration_ms": now.track.duration_ms,
+			}),
+			None => serde_json::json!({ "state": "stopped" }),
+		}
+		.to_string()
+    }
+
+    /// Tells the subscribers when the track or its pause state changed.
+    fn publish(&mut self) {
+        let state = self
+            .now
+            .as_ref()
+            .map(|now| (now.track.id, self.engine.paused()));
+        if state != self.published {
+            self.published = state;
+            let status = self.status();
+            self.subscribers
+                .retain(|subscriber| subscriber.send(status.clone()).is_ok());
+        }
+    }
+
+    /// How long the loop may wait before the transport's clock needs a
+    /// redraw: until the next whole second of the playing track.
+    fn tick(&self) -> Option<Duration> {
+        (self.now.is_some() && !self.engine.paused()).then(|| {
+            Duration::from_millis(1020 - u64::from(self.engine.position().subsec_millis()))
+        })
+    }
+
+    /// The whole screen.
+    fn view(&self) -> View<Msg> {
+        let main = if self.stats.tracks == 0 {
+            nodes![self.head(), self.blank()]
+        } else {
+            nodes![self.head(), self.nav(), self.bar(), self.body()]
+        };
+        let mut dock: Vec<Node<Msg>> = Vec::new();
+        if let Some(now) = &self.now {
+            dock.push(self.transport(now).into());
+        }
+        dock.push(self.legend().into());
+        View::new().main(main).dock(dock)
+    }
+
+    /// The head row: the name, the library's totals and the scanned folders,
+    /// then the scan and Rescan.
+    fn head(&self) -> ui::Row<Msg> {
+        let s = &self.stats;
+        let mut about = if s.tracks == 0 {
+            Vec::new()
+        } else {
+            vec![
+                format!("{} tracks", grouped(s.tracks)),
+                format!("{} albums", grouped(s.albums)),
+                format!("{} artists", grouped(s.artists)),
+                hours(s.duration_ms),
+            ]
+        };
+        about.extend(self.roots.iter().map(|root| tilde(root)));
+        let title = ui::text(spans![
+            ui::span("Clio").style("title"),
+            "   ",
+            ui::span(about.join(" · ")).style("muted")
+        ])
+        .key("title");
+        let mut end = ui::row().key("end").gap("md").align("center");
+        if let Some(scan) = self.scan
+            && scan.total > 0
+        {
+            end = end.child(
+                ui::progress()
+                    .key("scan")
+                    .value(scan.done as f64 / scan.total as f64)
+                    .label(format!(
+                        "{} / {}",
+                        grouped(scan.done as u64),
+                        grouped(scan.total as u64)
+                    ))
+                    .min(Bound::w(Extent::Ch(32.0))),
+            );
+        }
+        // An empty library offers its one action, the scan, on the page.
+        if self.stats.tracks > 0 || self.scan.is_some() {
+            end = end.child(
+                ui::button("Rescan")
+                    .key("rescan")
+                    .icon("repeat")
+                    .keys(["r"])
+                    .busy(self.scan.is_some())
+                    .on_click(Msg::Rescan),
+            );
+        }
+        ui::row()
+            .key("head")
+            .justify("between")
+            .align("center")
+            .child(title)
+            .child(end)
+    }
+
+    /// The page of a library with no tracks: the scan under way, or how to
+    /// start one.
+    fn blank(&self) -> Node<Msg> {
+        if self.scan.is_some() {
+            return ui::skeleton()
+                .key("loading")
+                .shape("rows")
+                .rows(8u32)
+                .into();
+        }
+        let folder = self
+            .roots
+            .first()
+            .cloned()
+            .or_else(|| paths::default_root().ok())
+            .map_or_else(|| "your music folder".to_owned(), |root| tilde(&root));
+        ui::empty("No music yet")
+            .key("blank")
+            .icon("wave")
+            .text(format!("Scan {folder} to build the library."))
+            .child(
+                ui::button(format!("Scan {folder}"))
+                    .key("scan")
+                    .variant("primary")
+                    .keys(["r"])
+                    .on_click(Msg::Rescan),
+            )
+            .into()
+    }
+
+    /// The tabs: one per listing.
+    fn nav(&self) -> ui::Tabs<Msg> {
+        ui::tabs()
+            .key("nav")
+            .active(self.tab.id())
+            .tab("tracks", "Tracks")
+            .tab("albums", "Albums")
+            .tab("artists", "Artists")
+            .on_select(|id| Msg::Tab(id.to_owned()))
+    }
+
+    /// The toolbar: the search field, the scope chip and the favorites
+    /// filter of the Tracks tab, and the pager.
+    fn bar(&self) -> ui::Row<Msg> {
+        let mut bar = ui::row().key("bar").gap("md").align("center").child(
+            ui::input()
+                .key("search")
+                .text(self.query.clone())
+                .cursor(self.query.encode_utf16().count())
+                .placeholder("Search titles, artists and albums")
+                .icon("search")
+                .keys(["/"])
+                .clear(true)
+                .grow(1.0)
+                .on_focus(Msg::Search)
+                .on_action("clear", Msg::ClearSearch),
+        );
+        if self.tab == Tab::Tracks {
+            if let Some(scope) = &self.scope {
+                let label = match scope {
+                    Scope::Album { album, .. } => format!("Album: {album}"),
+                    Scope::Artist(name) => format!("Artist: {name}"),
+                };
+                bar = bar.child(
+                    ui::button(label)
+                        .key("scope")
+                        .variant("quiet")
+                        .icon("x")
+                        .keys(["esc"])
+                        .title("Back to the whole library")
+                        .on_click(Msg::Unscope),
+                );
+            }
+            bar = bar.child(
+                ui::tabs()
+                    .key("filter")
+                    .variant("segmented")
+                    .active(if self.favorites { "favorites" } else { "all" })
+                    .tab("all", "All")
+                    .tab(
+                        "favorites",
+                        spans![
+                            "Favorites ",
+                            ui::span(grouped(self.stats.favorites)).style("muted")
+                        ],
+                    )
+                    .on_select(|id| Msg::Favorites(id == "favorites")),
+            );
+        }
+        let (page, total) = match self.tab {
+            Tab::Tracks => (self.tracks.page, self.tracks.total),
+            Tab::Albums => (self.albums.page, self.albums.total),
+            Tab::Artists => (self.artists.page, self.artists.total),
+        };
+        if total > PAGE {
+            bar = bar.child(
+                ui::pager()
+                    .key("pager")
+                    .variant("range")
+                    .page(page + 1)
+                    .total(total)
+                    .size(PAGE)
+                    .label(self.tab.noun())
+                    .on_change(|change| Msg::Turn(change.value.as_u64().unwrap_or(1))),
+            );
+        }
+        bar
+    }
+
+    /// The shown listing over the selected row's details. A stacked split is
+    /// the one node that takes the height `main` has left, so the listing
+    /// scrolls in its pane and the details stay in view.
+    fn body(&self) -> Node<Msg> {
+        let (table, detail) = match self.tab {
+            Tab::Tracks => (
+                self.tracks_table(),
+                self.tracks.current().map(|t| self.track_detail(t)),
+            ),
+            Tab::Albums => (self.albums_table(), self.albums.current().map(album_detail)),
+            Tab::Artists => (
+                self.artists_table(),
+                self.artists.current().map(artist_detail),
+            ),
+        };
+        let mut panes: Vec<Node<Msg>> = nodes![table];
+        if let Some(detail) = detail {
+            panes.push(detail.key("detail").into());
+        }
+        ui::split()
+            .key(self.tab.id())
+            .dir("col")
+            .grow(1.0)
+            .sizes(vec![0.9, 0.1])
+            .prop("min", ["8lines", "6lines"])
+            .children(panes)
+            .into()
+    }
+
+    /// A selectable table with its handlers and selection; rows are named by
+    /// their place on the page.
+    fn table(&self, selected: usize, empty: String) -> ui::Table<Msg> {
+        ui::table()
+            .key("table")
+            .selectable(true)
+            .selected(selected.to_string())
+            .empty(empty)
+            .on_select(|id| Msg::Select(id.to_owned()))
+            .on_activate(|id| Msg::Open(id.to_owned()))
+    }
+
+    /// What a listing with no rows says.
+    fn nothing(&self, what: &str) -> String {
+        if self.query.trim().is_empty() {
+            format!("No {what}")
+        } else {
+            format!("No {what} match \u{201c}{}\u{201d}", self.query.trim())
+        }
+    }
+
+    /// The tracks table.
+    fn tracks_table(&self) -> ui::Table<Msg> {
+        let what = if self.favorites {
+            "favorite tracks"
+        } else {
+            "tracks"
+        };
+        let mut table = self
+            .table(self.tracks.selected, self.nothing(what))
+            .col(Column::new("title", "Title").grow(2.0).priority(6.0))
+            .col(Column::new("artist", "Artist").grow(1.0).priority(4.0))
+            .col(Column::new("album", "Album").grow(1.0).priority(3.0))
+            .col(Column::new("favorite", "\u{2605}").priority(2.0))
+            .col(
+                Column::new("time", "Time")
+                    .align(TextAlign::End)
+                    .mono(true)
+                    .priority(5.0),
+            );
+        let playing = self.now.as_ref().map(|now| now.track.id);
+        for (at, track) in self.tracks.rows.iter().enumerate() {
+            let mut title = TextCell::new(track.title.as_str());
+            if playing == Some(track.id) {
+                title = title
+                    .icon(if self.engine.paused() {
+                        "pause"
+                    } else {
+                        "play"
+                    })
+                    .tone(Tone::Accent);
+            }
+            // A favorite wears a dot under the star: a star glyph is cut in a
+            // column one character wide.
+            let mut favorite = TextCell::new("");
+            if track.favorite {
+                favorite = favorite.dot(Tone::Accent).title("Favorite");
+            }
+            table = table.row(
+                TableRow::new(at.to_string())
+                    .cell("title", title)
+                    .cell("artist", or(&track.artist, "Unknown artist"))
+                    .cell("album", or(&track.album, "Unknown album"))
+                    .cell("favorite", favorite)
+                    .cell("time", clock(track.duration_ms)),
+            );
+        }
+        table
+    }
+
+    /// The albums table.
+    fn albums_table(&self) -> ui::Table<Msg> {
+        let mut table = self
+            .table(self.albums.selected, self.nothing("albums"))
+            .col(Column::new("album", "Album").grow(1.0).priority(6.0))
+            .col(Column::new("artist", "Artist").priority(4.0))
+            .col(
+                Column::new("year", "Year")
+                    .align(TextAlign::End)
+                    .mono(true)
+                    .priority(2.0),
+            )
+            .col(
+                Column::new("tracks", "Tracks")
+                    .align(TextAlign::End)
+                    .mono(true)
+                    .priority(3.0),
+            )
+            .col(
+                Column::new("time", "Time")
+                    .align(TextAlign::End)
+                    .mono(true)
+                    .priority(5.0),
+            );
+        for (at, album) in self.albums.rows.iter().enumerate() {
+            table = table.row(
+                TableRow::new(at.to_string())
+                    .cell("album", album.album.as_str())
+                    .cell("artist", or(&album.album_artist, "Unknown artist"))
+                    .cell(
+                        "year",
+                        album.year.map(|y| y.to_string()).unwrap_or_default(),
+                    )
+                    .cell("tracks", album.tracks.to_string())
+                    .cell("time", clock(album.duration_ms)),
+            );
+        }
+        table
+    }
+
+    /// The artists table.
+    fn artists_table(&self) -> ui::Table<Msg> {
+        let mut table = self
+            .table(self.artists.selected, self.nothing("artists"))
+            .col(Column::new("artist", "Artist").grow(1.0).priority(6.0))
+            .col(
+                Column::new("albums", "Albums")
+                    .align(TextAlign::End)
+                    .mono(true)
+                    .priority(3.0),
+            )
+            .col(
+                Column::new("tracks", "Tracks")
+                    .align(TextAlign::End)
+                    .mono(true)
+                    .priority(4.0),
+            )
+            .col(
+                Column::new("time", "Time")
+                    .align(TextAlign::End)
+                    .mono(true)
+                    .priority(5.0),
+            );
+        for (at, artist) in self.artists.rows.iter().enumerate() {
+            table = table.row(
+                TableRow::new(at.to_string())
+                    .cell("artist", artist.name.as_str())
+                    .cell("albums", artist.albums.to_string())
+                    .cell("tracks", artist.tracks.to_string())
+                    .cell("time", clock(artist.duration_ms)),
+            );
+        }
+        table
+    }
+
+    /// The selected track's details: its tags and file, Favorite and Play.
+    fn track_detail(&self, track: &Track) -> ui::Col<Msg> {
+        let mut facts = ui::kv().item("Album", or(&track.album, "Unknown album"));
+        if let Some(number) = track.track_no {
+            let place = match track.disc_no {
+                Some(disc) => format!("{number} on disc {disc}"),
+                None => number.to_string(),
+            };
+            facts = facts.item("Track", mono(place));
+        }
+        if let Some(year) = track.year {
+            facts = facts.item("Year", mono(year.to_string()));
+        }
+        if !track.genre.is_empty() {
+            facts = facts.item("Genre", track.genre.as_str());
+        }
+        let mut format = track.format.clone();
+        if let Some(kbps) = track.bitrate_kbps {
+            format.push_str(&format!(" · {kbps} kbps"));
+        }
+        if let Some(rate) = track.sample_rate {
+            format.push_str(&format!(" · {} kHz", f64::from(rate) / 1000.0));
+        }
+        facts = facts
+            .item("Length", mono(clock(track.duration_ms)))
+            .item("Format", mono(format));
+        let playing = self
+            .now
+            .as_ref()
+            .is_some_and(|now| now.track.id == track.id);
+        let actions = nodes![
+            ui::button("Favorite")
+                .key("favorite")
+                .size("sm")
+                .on(track.favorite)
+                .keys(["f"])
+                .on_click(Msg::Favorite),
+            ui::button(if playing { "Play again" } else { "Play" })
+                .key("play")
+                .variant("primary")
+                .size("sm")
+                .icon("play")
+                .keys(["enter"])
+                .on_click(Msg::Play),
+        ];
+        details(
+            &track.title,
+            or(&track.artist, "Unknown artist"),
+            actions,
+            facts,
+        )
+        .child(ui::text(ui::span(tilde(Path::new(&track.path))).style("path")).key("file"))
+    }
+
+    /// The transport: previous, pause and next, what plays, where it is and
+    /// the volume. The slider reads its milliseconds as a duration itself.
+    fn transport(&self, now: &Now) -> ui::Row<Msg> {
+        let paused = self.engine.paused();
+        let length = now.track.duration_ms as f64;
+        let position = (self.engine.position().as_secs_f64() * 1000.0).min(length);
+        let buttons = ui::buttons()
+            .key("keys")
+            .label("Playback")
+            .child(
+                ui::button("")
+                    .key("prev")
+                    .icon("rewind")
+                    .aria("Previous")
+                    .title("Previous (b)")
+                    .on_click(Msg::Prev),
+            )
+            .child(
+                ui::button("")
+                    .key("toggle")
+                    .icon(if paused { "play" } else { "pause" })
+                    .aria(if paused { "Play" } else { "Pause" })
+                    .title(if paused {
+                        "Play (space)"
+                    } else {
+                        "Pause (space)"
+                    })
+                    .on_click(Msg::Toggle),
+            )
+            .child(
+                ui::button("")
+                    .key("next")
+                    .icon("fast-forward")
+                    .aria("Next")
+                    .title("Next (n)")
+                    .on_click(Msg::Next),
+            );
+        let what = ui::text(spans![
+            ui::span(now.track.title.as_str()).style("strong"),
+            "   ",
+            ui::span(or(&now.track.artist, "Unknown artist")).style("muted"),
+        ])
+        .key("what")
+        .grow(1.0)
+        .basis(0.0);
+        let seek = ui::slider()
+            .key("seek")
+            .value(SliderValue::One(position))
+            .min(0.0)
+            .max(length.max(1000.0))
+            .step(1000.0)
+            .format("duration")
+            .grow(2.0)
+            .basis(0.0)
+            .on_change(|change| Msg::Seek(change.value.as_f64().unwrap_or(0.0)));
+        let volume =
+            ui::text(ui::span(format!("Volume {}%", volume_percent(&self.engine))).style("muted"))
+                .key("volume");
+        ui::row()
+            .key("transport")
+            .gap("md")
+            .align("center")
+            .children(nodes![buttons, what, seek, volume])
+    }
+
+    /// The key legend and the last note.
+    fn legend(&self) -> ui::Row<Msg> {
+        let key = |k: &str| ui::span(k).style("key");
+        let muted = |t: &str| ui::span(t).style("muted");
+        let keys = if self.stats.tracks == 0 {
+            spans![key("r"), muted(" scan  "), key("q"), muted(" quit")]
+        } else if self.searching {
+            spans![
+                muted("Type to search  "),
+                key("up"),
+                key("down"),
+                muted(" move  "),
+                key("enter"),
+                muted(" done  "),
+                key("esc"),
+                muted(" back"),
+            ]
+        } else {
+            spans![
+                key("/"),
+                muted(" search  "),
+                key("tab"),
+                muted(" views  "),
+                key("j"),
+                key("k"),
+                muted(" move  "),
+                key("enter"),
+                muted(" open  "),
+                key("p"),
+                muted(" play  "),
+                key("space"),
+                muted(" pause  "),
+                key("b"),
+                key("n"),
+                muted(" skip  "),
+                key("left"),
+                key("right"),
+                muted(" seek  "),
+                key("-"),
+                key("="),
+                muted(" volume  "),
+                key("f"),
+                muted(" favorite  "),
+                key("shift"),
+                key("f"),
+                muted(" favorites  "),
+                key("q"),
+                muted(" quit"),
+            ]
+        };
+        let note = ui::span(self.note.text.as_str()).style(if self.note.error {
+            "error"
+        } else {
+            "muted"
+        });
+        ui::row()
+            .key("legend")
+            .justify("between")
+            .align("center")
+            .gap("md")
+            .child(ui::text(keys).key("keys"))
+            .child(ui::text(note).key("note"))
+    }
+}
+
+/// A details pane: the object's name and a muted fact about it, its actions
+/// at the end of that row, then its facts on a line.
+fn details(name: &str, meta: &str, actions: Vec<Node<Msg>>, facts: ui::Kv<Msg>) -> ui::Col<Msg> {
+    let name = ui::text(spans![
+        ui::span(name).style("strong"),
+        "   ",
+        ui::span(meta).style("muted")
+    ])
+    .key("name");
+    ui::col()
+        .gap("sm")
+        .child(
+            ui::row()
+                .key("head")
+                .justify("between")
+                .align("center")
+                .gap("md")
+                .child(name)
+                .child(ui::row().key("actions").gap("sm").children(actions)),
+        )
+        .child(facts.key("facts").layout("inline"))
+}
+
+/// The two actions of an album or an artist: list its tracks, or play it.
+fn collection(play: &str) -> Vec<Node<Msg>> {
+    nodes![
+        ui::button("Show tracks")
+            .key("show")
+            .size("sm")
+            .keys(["enter"])
+            .on_click(Msg::Show),
+        ui::button(play)
+            .key("play")
+            .variant("primary")
+            .size("sm")
+            .icon("play")
+            .keys(["p"])
+            .on_click(Msg::Play),
+    ]
+}
+
+/// The selected album's details.
+fn album_detail(album: &Album) -> ui::Col<Msg> {
+    let mut facts = ui::kv();
+    if let Some(year) = album.year {
+        facts = facts.item("Year", mono(year.to_string()));
+    }
+    facts = facts
+        .item("Tracks", mono(album.tracks.to_string()))
+        .item("Length", mono(clock(album.duration_ms)));
+    details(
+        &album.album,
+        or(&album.album_artist, "Unknown artist"),
+        collection("Play album"),
+        facts,
+    )
+}
+
+/// The selected artist's details.
+fn artist_detail(artist: &Artist) -> ui::Col<Msg> {
+    let facts = ui::kv()
+        .item("Albums", mono(artist.albums.to_string()))
+        .item("Tracks", mono(artist.tracks.to_string()))
+        .item("Length", mono(clock(artist.duration_ms)));
+    details(&artist.name, "Artist", collection("Play all"), facts)
+}
+
+/// The engine's volume in percent.
+fn volume_percent(engine: &Engine) -> i16 {
+    (engine.volume() * 100.0).round() as i16
+}
+
+/// `value`, or `fallback` when a tag is missing.
+fn or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+    if value.is_empty() { fallback } else { value }
+}
+
+/// `v` in the mono face.
+fn mono(v: impl Into<String>) -> Text {
+    ui::span(v).style("mono").into()
+}
+
+/// `ms` as a clock: `3:07`, `1:02:45`.
+fn clock(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+/// `ms` as a total: `42 min`, `61 h 12 min`.
+fn hours(ms: u64) -> String {
+    let minutes = ms / 60_000;
+    if minutes < 60 {
+        format!("{minutes} min")
+    } else {
+        format!("{} h {} min", minutes / 60, minutes % 60)
+    }
+}
+
+/// `n` with thousands separators.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// `path` with the home directory written `~`.
+fn tilde(path: &Path) -> String {
+    match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+        Some(rest) => format!("~/{}", rest.display()),
+        None => path.display().to_string(),
+    }
+}
+
+/// Runs the browser in this pane, or prints the library where no terminal
+/// speaks TSP.
+pub fn run() -> Result<()> {
+    let database = paths::database()?;
+    let library = Library::open(&database)?;
+    let Some(mut session) = Session::<Msg>::connect(Options::new().app("clio"))? else {
+        return print(&library);
+    };
+    let waker = session
+        .waker()
+        .context("this terminal's input cannot be interrupted")?;
+    let (tx, rx) = mpsc::channel();
+    let mailbox = Mailbox { tx, waker };
+    let _server = control::serve({
+        let mailbox = mailbox.clone();
+        move |request, reply| mailbox.post(Wake::Control(request, reply))
+    })?;
+    let mut app = App::new(library, database, mailbox)?;
+    let surface = session.open(SurfaceOptions::screen().title("Clio").font(Font::Sans))?;
+    let mut searching = false;
+    let mut changed = true;
+    loop {
+        if changed {
+            session.render(surface, app.view())?;
+            if app.searching != searching {
+                searching = app.searching;
+                session.focus(surface, searching.then_some(SEARCH))?;
+            }
+            app.publish();
+        }
+        changed = match session.next(app.tick())? {
+            // The clock ticked, or another thread posted.
+            None => true,
+            Some(Input::Msg(msg, _)) => {
+                let result = app.update(msg);
+                app.report(result);
+                true
+            }
+            Some(Input::Key(key)) => match app.key(&key) {
+                Ok(Handled::Quit) => break,
+                Ok(Handled::No) => false,
+                Ok(Handled::Yes) => true,
+                Err(e) => {
+                    app.report(Err(e));
+                    true
+                }
+            },
+            Some(Input::Event(_) | Input::Clipboard(_)) => false,
+        };
+        for wake in rx.try_iter() {
+            let result = app.wake(wake);
+            app.report(result);
+            changed = true;
+        }
+    }
+    session.close()?;
+    Ok(())
+}
+
+/// Prints the library's totals and first tracks as plain text.
+fn print(library: &Library) -> Result<()> {
+    let stats = library.stats()?;
+    println!(
+        "{} tracks, {} albums, {} artists, {}",
+        grouped(stats.tracks),
+        grouped(stats.albums),
+        grouped(stats.artists),
+        hours(stats.duration_ms)
+    );
+    for track in library.tracks(&Filter::default(), 0)? {
+        println!(
+            "{}  {} \u{2014} {}",
+            clock(track.duration_ms),
+            or(&track.artist, "Unknown artist"),
+            track.title
+        );
+    }
+    if stats.tracks > PAGE {
+        println!("\u{2026} {} more", grouped(stats.tracks - PAGE));
+    }
+    println!("The browser needs a terminal that speaks TSP (Tern).");
+    Ok(())
+}
