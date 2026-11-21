@@ -82,6 +82,10 @@ pub struct Status {
     /// Why the request failed, or why tracks were skipped.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What went wrong when listens were last sent to the scrobbling
+    /// services; gone once they are sent again and it goes well.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scrobbling: Option<String>,
 }
 
 /// What the player is doing.

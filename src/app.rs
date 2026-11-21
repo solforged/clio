@@ -241,6 +241,10 @@ struct App {
     /// How far the running scan is.
     scan: Option<Progress>,
     note: Note,
+    /// How many listens each scrobbling service has yet to get.
+    waiting: Vec<(String, u64)>,
+    /// What went wrong when the player last sent listens to those services.
+    scrobbling: Option<String>,
     musicbrainz: Arc<MusicBrainz>,
     /// The album whose tags are reviewed, in place of the listings.
     review: Option<Review>,
@@ -261,6 +265,8 @@ impl App {
             stats: library.stats()?,
             roots: library.roots()?,
             server: Jellyfin::open(&library)?.map(Arc::new),
+            waiting: library.waiting()?,
+            scrobbling: None,
             library,
             database,
             mailbox,
@@ -449,6 +455,7 @@ impl App {
     fn hear(&mut self, status: Status) {
         self.playback = status.playback;
         self.heard = Instant::now();
+        self.scrobbling = status.scrobbling;
         if let Some(error) = status.error {
             self.note = Note {
                 text: error,
@@ -721,7 +728,12 @@ impl App {
     /// Applies what another thread reported.
     fn wake(&mut self, wake: Wake) -> Result<()> {
         match wake {
-            Wake::Player(status) => self.hear(status?),
+            // A line comes after every round of scrobbling too: what waits
+            // for the services may have changed.
+            Wake::Player(status) => {
+                self.hear(status?);
+                self.waiting = self.library.waiting()?;
+            }
             Wake::Scanning(progress) => self.scan = Some(progress),
             Wake::Scanned(summary) => {
                 self.scan = None;
@@ -731,6 +743,7 @@ impl App {
                     error: false,
                 };
                 self.roots = self.library.roots()?;
+                self.waiting = self.library.waiting()?;
                 self.stats = self.library.stats()?;
                 self.reload()?;
             }
@@ -764,15 +777,18 @@ impl App {
 
     /// The whole screen.
     fn view(&self) -> View<Msg> {
-        let main = if let Some(review) = &self.review {
-            let mut main: Vec<Node<Msg>> = nodes![self.head()];
+        let mut main: Vec<Node<Msg>> = nodes![self.head()];
+        if let Some(trouble) = &self.scrobbling {
+            let trouble = ui::span(format!("Scrobbling: {trouble}")).style("warning");
+            main.push(ui::text(trouble).key("scrobbling").into());
+        }
+        if let Some(review) = &self.review {
             main.extend(review.view());
-            main
         } else if self.stats.tracks == 0 {
-            nodes![self.head(), self.blank()]
+            main.push(self.blank());
         } else {
-            nodes![self.head(), self.nav(), self.bar(), self.body()]
-        };
+            main.extend(nodes![self.nav(), self.bar(), self.body()]);
+        }
         let mut dock: Vec<Node<Msg>> = Vec::new();
         if let Some(now) = self.playback.loaded() {
             dock.push(self.transport(now).into());
@@ -782,7 +798,7 @@ impl App {
     }
 
     /// The head row: the name, the library's totals and the scanned folders,
-    /// then the scan and Rescan.
+    /// then what waits for the scrobbling services, the scan and Rescan.
     fn head(&self) -> ui::Row<Msg> {
         let s = &self.stats;
         let mut about = if s.tracks == 0 {
@@ -808,6 +824,14 @@ impl App {
         ])
         .key("title");
         let mut end = ui::row().key("end").gap("md").align("center");
+        for (at, (service, count)) in self.waiting.iter().enumerate() {
+            end = end.child(
+                ui::badge(format!("{count} not yet at {service}"))
+                    .key(format!("waiting{at}"))
+                    .tone(Tone::Warning)
+                    .title(format!("Listens {service} has yet to get")),
+            );
+        }
         if let Some(scan) = self.scan
             && scan.total > 0
         {

@@ -44,6 +44,9 @@ enum Event {
     /// The download begun in this turn is over: here is the file, or why
     /// there is none.
     Fetched(u64, Result<PathBuf>),
+    /// The scrobbler sent the services what it had: here is what went wrong
+    /// with it, if anything did.
+    Scrobbled(Option<String>),
 }
 
 /// The track that is to play, and where it sits in the queue.
@@ -72,6 +75,9 @@ struct Player {
     subscribers: Vec<Sender<Status>>,
     /// Where the scrobbler hears what plays and what was listened to.
     scrobbler: Sender<Notice>,
+    /// What went wrong when the scrobbler last sent listens; every status
+    /// line says it, until a round goes well.
+    trouble: Option<String>,
 }
 
 impl Player {
@@ -272,6 +278,7 @@ impl Player {
         Status {
             playback: self.playback(),
             error,
+            scrobbling: self.trouble.clone(),
         }
     }
 
@@ -333,6 +340,13 @@ impl Player {
                 self.publish(&status);
             }
             Event::Fetched(..) => {}
+            // What waits for the services has changed, and what went wrong
+            // may have: both are for whoever watches to show.
+            Event::Scrobbled(trouble) => {
+                self.trouble = trouble;
+                let status = self.status(Ok(()));
+                self.publish(&status);
+            }
         }
     }
 }
@@ -354,11 +368,15 @@ pub fn run() -> Result<()> {
     let server = control::serve(move |request, reply| {
         let _ = requests.send(Event::Request(request, reply));
     })?;
-    let (scrobbler, scrobbling) = scrobble::start();
+    let scrobbled = tx.clone();
+    let (scrobbler, scrobbling) = scrobble::start(move |trouble| {
+        let _ = scrobbled.send(Event::Scrobbled(trouble));
+    });
     let mut player = Player {
         library,
         engine,
         events: tx,
+        trouble: None,
         queue: Vec::new(),
         now: None,
         turn: 0,

@@ -4,7 +4,8 @@
 //! be reached.
 //!
 //! One thread does all of it, so the player never waits for a service, and
-//! no listen is sent twice.
+//! no listen is sent twice. What goes wrong with the sending it writes to
+//! the log and tells the player, for whoever watches the player.
 
 use std::{
     sync::mpsc::{self, Sender},
@@ -144,23 +145,27 @@ impl Scrobbler {
         Ok((&mut self.library, services))
     }
 
-    /// Tells the services that the track of `listen` began to play.
-    fn playing(&mut self, listen: &Listen) -> Result<()> {
+    /// Tells the services that the track of `listen` began to play. Nothing
+    /// is lost when one does not hear of it, so only the log learns why.
+    fn playing(&mut self, listen: &Listen) {
         if !named(listen) {
-            return Ok(());
+            return;
         }
-        let (_, services) = self.services()?;
-        for service in services {
-            // Nothing is lost with it: the listen itself comes later.
-            if let Err(e) = service.playing(listen) {
-                eprintln!("clio: {}: {e:#}", service.name());
+        match self.services() {
+            Ok((_, services)) => {
+                for service in services {
+                    if let Err(e) = service.playing(listen) {
+                        eprintln!("clio: {}: {e:#}", service.name());
+                    }
+                }
             }
+            Err(e) => eprintln!("clio: scrobbling: {e:#}"),
         }
-        Ok(())
     }
 
     /// Records `listen` and sends the services what they have yet to get.
-    fn listened(&mut self, listen: &Listen) -> Result<()> {
+    /// Returns what went wrong with the sending.
+    fn listened(&mut self, listen: &Listen) -> Result<Vec<String>> {
         let (library, services) = self.services()?;
         // No service takes a listen without a title and an artist: such a
         // one stays here.
@@ -173,19 +178,23 @@ impl Scrobbler {
         send(library, services)
     }
 
-    /// Sends the services what they have yet to get.
-    fn flush(&mut self) -> Result<()> {
+    /// Sends the services what they have yet to get. Returns what went wrong
+    /// with it.
+    fn flush(&mut self) -> Result<Vec<String>> {
         let (library, services) = self.services()?;
         send(library, services)
     }
 }
 
 /// Sends each of `services` the listens `library` holds for it, the oldest
-/// first, until none is left or the service cannot be reached.
-fn send(library: &mut Library, services: Vec<&mut dyn Service>) -> Result<()> {
+/// first, until none is left or the service cannot be reached. Returns what
+/// went wrong, each trouble with the name of its service.
+fn send(library: &mut Library, services: Vec<&mut dyn Service>) -> Result<Vec<String>> {
+    let mut troubles = Vec::new();
     for service in services {
+        let name = service.name();
         loop {
-            let waiting = library.unsent(service.name(), BATCH)?;
+            let waiting = library.unsent(name, BATCH)?;
             if waiting.is_empty() {
                 break;
             }
@@ -195,26 +204,35 @@ fn send(library: &mut Library, services: Vec<&mut dyn Service>) -> Result<()> {
                 // Asking again would get the same answer: they wait no
                 // longer.
                 Ok(Answer::Refused(why)) => {
-                    let (name, count) = (service.name(), listens.len());
-                    eprintln!("clio: {name} refused {count} listens: {why}");
+                    troubles.push(format!("{name} refused {} listens: {why}", listens.len()));
                 }
                 // They wait for the next listen, or the player's next start.
                 Err(e) => {
-                    eprintln!("clio: {}: {e:#}", service.name());
+                    troubles.push(format!("{name}: {e:#}"));
                     break;
                 }
             }
-            library.sent(service.name(), &ids)?;
+            library.sent(name, &ids)?;
         }
     }
-    Ok(())
+    Ok(troubles)
 }
 
-/// Starts the scrobbler's thread and returns where its notices go. The
-/// thread ends once the sender is dropped and what it was told is done.
-pub fn start() -> (Sender<Notice>, JoinHandle<()>) {
+/// Starts the scrobbler's thread and returns where its notices go. After
+/// every round of sending, `told` hears what went wrong with it, or `None`;
+/// either way, what waits for the services may have changed. The thread ends
+/// once the sender is dropped and what it was told is done.
+pub fn start(told: impl Fn(Option<String>) + Send + 'static) -> (Sender<Notice>, JoinHandle<()>) {
     let (tx, notices) = mpsc::channel();
     let thread = thread::spawn(move || {
+        // The log gets a line for each trouble, `told` one for them all.
+        let tell = |sent: Result<Vec<String>>| {
+            let troubles = sent.unwrap_or_else(|e| vec![format!("scrobbling: {e:#}")]);
+            for trouble in &troubles {
+                eprintln!("clio: {trouble}");
+            }
+            told((!troubles.is_empty()).then(|| troubles.join("; ")));
+        };
         let library = paths::database().and_then(|path| Library::open(&path));
         let mut scrobbler = match library {
             Ok(library) => Scrobbler {
@@ -222,23 +240,15 @@ pub fn start() -> (Sender<Notice>, JoinHandle<()>) {
                 listenbrainz: None,
                 lastfm: None,
             },
-            Err(e) => {
-                eprintln!("clio: no scrobbling: {e:#}");
-                return;
-            }
-        };
-        let report = |result: Result<()>| {
-            if let Err(e) = result {
-                eprintln!("clio: scrobbling: {e:#}");
-            }
+            Err(e) => return tell(Err(e.context("no library to keep listens in"))),
         };
         // What an earlier run could not send goes first.
-        report(scrobbler.flush());
+        tell(scrobbler.flush());
         for notice in notices {
-            report(match notice {
+            match notice {
                 Notice::Playing(listen) => scrobbler.playing(&listen),
-                Notice::Listened(listen) => scrobbler.listened(&listen),
-            });
+                Notice::Listened(listen) => tell(scrobbler.listened(&listen)),
+            }
         }
     });
     (tx, thread)
@@ -332,7 +342,8 @@ mod tests {
         let last = BATCH as u64 + 2;
         let mut library = library(1..=last, &["A"]);
         let mut service = Scripted::new("A", vec![Ok(Answer::Taken), Ok(Answer::Taken)]);
-        send(&mut library, vec![&mut service]).unwrap();
+        let troubles = send(&mut library, vec![&mut service]).unwrap();
+        assert!(troubles.is_empty());
         assert_eq!(service.got.len(), 2);
         assert_eq!(service.got[0], (1..=BATCH as u64).collect::<Vec<_>>());
         assert_eq!(service.got[1], [last - 1, last]);
@@ -343,11 +354,13 @@ mod tests {
     fn listens_wait_for_a_service_that_cannot_be_reached() {
         let mut library = library(1..=2, &["A"]);
         let mut service = Scripted::new("A", vec![Err(anyhow!("no route")), Ok(Answer::Taken)]);
-        send(&mut library, vec![&mut service]).unwrap();
+        let troubles = send(&mut library, vec![&mut service]).unwrap();
+        assert_eq!(troubles.len(), 1);
         assert_eq!(waiting(&library, "A"), [1, 2]);
         // The next listen takes them along, ahead of itself.
         library.add_listen(&listen(3), &["A"]).unwrap();
-        send(&mut library, vec![&mut service]).unwrap();
+        let troubles = send(&mut library, vec![&mut service]).unwrap();
+        assert!(troubles.is_empty());
         assert_eq!(service.got, [vec![1, 2], vec![1, 2, 3]]);
         assert!(waiting(&library, "A").is_empty());
     }
@@ -356,7 +369,8 @@ mod tests {
     fn refused_listens_stop_waiting_but_stay_in_the_library() {
         let mut library = library(1..=1, &["A"]);
         let mut service = Scripted::new("A", vec![Ok(Answer::Refused("bad".to_owned()))]);
-        send(&mut library, vec![&mut service]).unwrap();
+        let troubles = send(&mut library, vec![&mut service]).unwrap();
+        assert_eq!(troubles.len(), 1);
         assert!(waiting(&library, "A").is_empty());
         assert_eq!(library.listens(10).unwrap().len(), 1);
     }
@@ -368,7 +382,10 @@ mod tests {
         library.add_listen(&listen(2), &["B"]).unwrap();
         let mut a = Scripted::new("A", vec![Err(anyhow!("no route"))]);
         let mut b = Scripted::new("B", vec![Ok(Answer::Taken)]);
-        send(&mut library, vec![&mut a, &mut b]).unwrap();
+        let troubles = send(&mut library, vec![&mut a, &mut b]).unwrap();
+        // The trouble says whose it is.
+        assert_eq!(troubles.len(), 1);
+        assert!(troubles[0].starts_with("A:"));
         assert_eq!(a.got, [vec![1]]);
         assert_eq!(b.got, [vec![1, 2]]);
         assert_eq!(waiting(&library, "A"), [1]);

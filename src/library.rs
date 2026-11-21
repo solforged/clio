@@ -622,6 +622,16 @@ impl Library {
         Ok(())
     }
 
+    /// How many listens each service has yet to get; a service that has
+    /// them all is left out.
+    pub fn waiting(&self) -> Result<Vec<(String, u64)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT service, COUNT(*) FROM unsent GROUP BY service ORDER BY service",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, count(row, 1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The `limit` latest listens, the newest first.
     pub fn listens(&self, limit: usize) -> Result<Vec<Logged>> {
         let mut stmt = self.conn.prepare_cached(&format!(
