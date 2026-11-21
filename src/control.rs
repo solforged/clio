@@ -1,17 +1,22 @@
-//! The control socket: how `clio ctl`, `clio watch` and the Tern plugin reach
-//! the running player.
+//! The control socket: how the browser, `clio ctl`, `clio watch` and the Tern
+//! plugin reach the player daemon.
 //!
 //! A client connects, writes one JSON request line and reads JSON status
 //! lines back: one for a command, one per playback change after `subscribe`.
 
 use std::{
-    fs,
+    env,
+    fs::{self, File},
     io::{self, BufRead, BufReader, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    os::unix::{
+        net::{UnixListener, UnixStream},
+        process::CommandExt,
+    },
     path::PathBuf,
+    process::{Command, Stdio},
     sync::mpsc::{self, Sender},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -19,19 +24,35 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths;
 
-/// What a status line says when no player answers.
-const STOPPED: &str = r#"{"state":"stopped"}"#;
+/// How long a command's answer may take: an output device that sleeps is
+/// slow to open.
+const ANSWER: Duration = Duration::from_secs(10);
+
+/// How long a new daemon may take to listen.
+const STARTUP: Duration = Duration::from_secs(2);
+
+/// How often a follower looks for a daemon while none runs.
+const POLL: Duration = Duration::from_secs(1);
 
 /// A request line: `{"cmd":"toggle"}`.
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "cmd", rename_all = "lowercase")]
 pub enum Request {
+    /// Play these tracks, named by their library ids, from the one at
+    /// `index`.
+    Play { tracks: Vec<i64>, index: usize },
     /// Pause or resume.
     Toggle,
     /// Play the next track of the queue.
     Next,
     /// Restart the track, or play the previous one.
     Prev,
+    /// Move playback to this position in the track.
+    Seek { ms: u64 },
+    /// Turn the volume by this many percent.
+    Volume { by: i8 },
+    /// Unload the track and forget the queue.
+    Stop,
     /// Report the status.
     Status,
     /// Report the status now and after every playback change.
@@ -45,10 +66,57 @@ impl Request {
             "toggle" => Self::Toggle,
             "next" => Self::Next,
             "prev" => Self::Prev,
+            "stop" => Self::Stop,
             "status" => Self::Status,
             _ => return None,
         })
     }
+}
+
+/// A status line: `{"state":"stopped"}`, or the loaded track's fields beside
+/// `"state":"playing"` or `"state":"paused"`.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Status {
+    #[serde(flatten)]
+    pub playback: Playback,
+    /// Why the request failed, or why tracks were skipped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// What the player is doing.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum Playback {
+    /// Nothing is loaded; so it is while no daemon runs.
+    #[default]
+    Stopped,
+    Playing(Loaded),
+    Paused(Loaded),
+}
+
+impl Playback {
+    /// The loaded track.
+    pub const fn loaded(&self) -> Option<&Loaded> {
+        match self {
+            Self::Stopped => None,
+            Self::Playing(loaded) | Self::Paused(loaded) => Some(loaded),
+        }
+    }
+}
+
+/// The loaded track, and where playback was in it when the line was written.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Loaded {
+    /// The track's id in the library.
+    pub id: i64,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    /// The volume, in percent.
+    pub volume: u8,
 }
 
 /// The listening socket; dropping it removes the socket file.
@@ -63,17 +131,17 @@ impl Drop for Server {
 }
 
 /// Listens on the control socket. Every request reaches `handle` on a
-/// connection's thread, with the sender of its reply lines: the connection
+/// connection's thread, with the sender of its status lines: the connection
 /// closes when the sender is dropped.
-pub fn serve(handle: impl Fn(Request, Sender<String>) + Send + Sync + 'static) -> Result<Server> {
+pub fn serve(handle: impl Fn(Request, Sender<Status>) + Send + Sync + 'static) -> Result<Server> {
     let path = paths::socket()?;
     let listener = match UnixListener::bind(&path) {
         Ok(listener) => listener,
         Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
             if UnixStream::connect(&path).is_ok() {
-                bail!("clio is already running; its pane has the player");
+                bail!("a daemon is already running");
             }
-            // A player that died left its socket behind.
+            // A daemon that died left its socket behind.
             fs::remove_file(&path)?;
             UnixListener::bind(&path)?
         }
@@ -92,8 +160,8 @@ pub fn serve(handle: impl Fn(Request, Sender<String>) + Send + Sync + 'static) -
     Ok(Server { path })
 }
 
-/// Reads one request from `stream` and writes its replies.
-fn answer(mut stream: UnixStream, handle: &impl Fn(Request, Sender<String>)) -> io::Result<()> {
+/// Reads one request from `stream` and writes the status lines it gets.
+fn answer(mut stream: UnixStream, handle: &impl Fn(Request, Sender<Status>)) -> io::Result<()> {
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line)?;
     let request = match serde_json::from_str(&line) {
@@ -102,51 +170,118 @@ fn answer(mut stream: UnixStream, handle: &impl Fn(Request, Sender<String>)) -> 
     };
     let (tx, rx) = mpsc::channel();
     handle(request, tx);
-    for reply in rx {
-        writeln!(stream, "{reply}")?;
+    for status in rx {
+        writeln!(stream, "{}", serde_json::to_string(&status)?)?;
     }
     Ok(())
 }
 
-/// Sends `request` to the running player.
-fn connect(request: Request) -> Result<BufReader<UnixStream>> {
-    let mut stream = UnixStream::connect(paths::socket()?).context("clio is not running")?;
-    writeln!(stream, "{}", serde_json::to_string(&request)?)?;
-    Ok(BufReader::new(stream))
+/// Connects to the daemon.
+fn connect() -> Result<UnixStream> {
+    UnixStream::connect(paths::socket()?).context("clio is not playing")
 }
 
-/// Sends `request` to the running player and returns its status line.
-pub fn request(request: Request) -> Result<String> {
-    let mut reply = String::new();
-    connect(request)?.read_line(&mut reply)?;
-    Ok(reply.trim_end().to_owned())
+/// Writes `request` to the daemon.
+fn send(stream: &mut UnixStream, request: &Request) -> Result<()> {
+    writeln!(stream, "{}", serde_json::to_string(request)?)?;
+    Ok(())
+}
+
+/// Sends `request` over `stream` and returns the status line that answers
+/// it.
+fn ask(mut stream: UnixStream, request: &Request) -> Result<Status> {
+    stream.set_read_timeout(Some(ANSWER))?;
+    send(&mut stream, request)?;
+    let mut line = String::new();
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .context("the player did not answer")?;
+    serde_json::from_str(&line).with_context(|| format!("the player answered {line:?}"))
+}
+
+/// Sends `request` to the daemon and returns the status line that answers
+/// it. Fails when no daemon runs: then nothing is playing.
+pub fn request(request: &Request) -> Result<Status> {
+    ask(connect()?, request)
+}
+
+/// Plays `tracks` from the one at `index`, starting a daemon when none
+/// runs.
+pub fn play(tracks: Vec<i64>, index: usize) -> Result<Status> {
+    let stream = match connect() {
+        Ok(stream) => stream,
+        Err(_) => {
+            let log = launch()?;
+            let deadline = Instant::now() + STARTUP;
+            loop {
+                match connect() {
+                    Ok(stream) => break stream,
+                    Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                    Err(_) => bail!("the player did not start; see {}", log.display()),
+                }
+            }
+        }
+    };
+    ask(stream, &Request::Play { tracks, index })
+}
+
+/// Starts a daemon and returns the path of its log. The daemon gets its own
+/// process group, which the hangup of a closing pane does not reach.
+fn launch() -> Result<PathBuf> {
+    let log = paths::log()?;
+    let errors = File::create(&log).with_context(|| format!("cannot write {}", log.display()))?;
+    let mut daemon = Command::new(env::current_exe()?)
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(errors)
+        .process_group(0)
+        .spawn()
+        .context("cannot start the player")?;
+    // A daemon that ends before this process does is reaped here.
+    thread::spawn(move || {
+        let _ = daemon.wait();
+    });
+    Ok(log)
+}
+
+/// Calls `hear` with the status now and after every playback change, until
+/// `hear` fails. While no daemon runs the status is `stopped`, said once,
+/// and the follower keeps looking for one.
+pub fn follow(mut hear: impl FnMut(Status) -> Result<()>) -> Result<()> {
+    // Whether the last status heard was `stopped`.
+    let mut stopped = false;
+    loop {
+        if let Ok(mut stream) = connect()
+            && send(&mut stream, &Request::Subscribe).is_ok()
+        {
+            // The lines end with the daemon.
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let status: Status = serde_json::from_str(&line)
+                    .with_context(|| format!("the player said {line:?}"))?;
+                stopped = status.playback.loaded().is_none();
+                hear(status)?;
+            }
+        }
+        if !stopped {
+            stopped = true;
+            hear(Status::default())?;
+        }
+        thread::sleep(POLL);
+    }
 }
 
 /// Prints a status line for every playback change, until stdin closes: a
-/// supervisor that goes away takes the watch with it. While no player runs
-/// it says `stopped` and keeps looking for one.
+/// supervisor that goes away takes the watch with it.
 pub fn watch() -> Result<()> {
     thread::spawn(|| {
         let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
         std::process::exit(0);
     });
     let mut out = io::stdout().lock();
-    let mut last = String::new();
-    let mut say = |line: &str| -> io::Result<()> {
-        if line != last {
-            writeln!(out, "{line}")?;
-            out.flush()?;
-            line.clone_into(&mut last);
-        }
+    follow(|status| {
+        writeln!(out, "{}", serde_json::to_string(&status)?)?;
+        out.flush()?;
         Ok(())
-    };
-    loop {
-        if let Ok(player) = connect(Request::Subscribe) {
-            for line in player.lines() {
-                say(&line?)?;
-            }
-        }
-        say(STOPPED)?;
-        thread::sleep(Duration::from_secs(1));
-    }
+    })
 }

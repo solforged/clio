@@ -2,6 +2,7 @@
 
 mod app;
 mod control;
+mod daemon;
 mod library;
 mod paths;
 mod player;
@@ -20,11 +21,14 @@ use crate::{control::Request, library::Library};
 
 const USAGE: &str = "\
 usage:
-  clio                               browse and play the library (in a Tern pane)
+  clio                               browse the library and play it (in a Tern pane)
   clio scan [DIR]...                 scan DIRs into the library (default: the folders
                                      scanned before, else the music folder)
-  clio ctl toggle|next|prev|status   control the running player; prints its status as JSON
+  clio ctl toggle|next|prev|stop|status
+                                     control the player; prints its status as JSON
   clio watch                         print the status as JSON at every playback change
+  clio daemon                        play in the background; the browser starts one
+                                     when asked to play
 ";
 
 fn main() -> ExitCode {
@@ -46,10 +50,11 @@ fn run() -> Result<()> {
         ["ctl", name] => {
             let request =
                 Request::named(name).with_context(|| format!("unknown command {name:?}"))?;
-            println!("{}", control::request(request)?);
+            println!("{}", serde_json::to_string(&control::request(&request)?)?);
             Ok(())
         }
         ["watch"] => control::watch(),
+        ["daemon"] => daemon::run(),
         ["help" | "--help" | "-h"] => {
             print!("{USAGE}");
             Ok(())

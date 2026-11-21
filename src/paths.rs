@@ -28,6 +28,11 @@ pub fn socket() -> Result<PathBuf> {
     Ok(data_dir()?.join("clio.sock"))
 }
 
+/// What the player daemon had to report, beside its database.
+pub fn log() -> Result<PathBuf> {
+    Ok(data_dir()?.join("daemon.log"))
+}
+
 /// Where music lives when no folder was ever scanned.
 pub fn default_root() -> Result<PathBuf> {
     dirs::audio_dir().context("no music directory on this platform; pass one to `clio scan`")

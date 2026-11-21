@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::mpsc::{self, Sender},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
@@ -20,31 +20,23 @@ use tern_sdk::{
 };
 
 use crate::{
-    control::{self, Request},
+    control::{self, Loaded, Playback, Request, Status},
     library::{Album, Artist, Filter, Library, PAGE, Scope, Stats, Track},
     paths,
-    player::Engine,
     scan::{self, Progress, Summary},
 };
 
 /// The search field's node id: region `main`, row `bar`, key `search`.
 const SEARCH: &str = "main.bar.search";
 
-/// The setting holding the volume, in percent.
-const VOLUME: &str = "volume";
-
 /// How far ← and → seek.
 const SEEK_STEP: Duration = Duration::from_secs(10);
 
-/// Past this position, "previous" restarts the track instead.
-const RESTART_AFTER: Duration = Duration::from_secs(3);
-
 /// What reaches the browser from other threads.
 enum Wake {
-    /// A request on the control socket, and where its status lines go.
-    Control(Request, Sender<String>),
-    /// The file loaded at this engine generation played to its end.
-    Ended(u64),
+    /// The player said what it is doing, or what it said made no sense and
+    /// the browser no longer follows it.
+    Player(Result<Status>),
     /// A scan got this far.
     Scanning(Progress),
     /// A scan finished.
@@ -183,12 +175,6 @@ impl<T> Listing<T> {
     }
 }
 
-/// The track that is loaded, and where it sits in the queue.
-struct Now {
-    index: usize,
-    track: Track,
-}
-
 /// The line at the end of the legend: the last thing that happened.
 #[derive(Default)]
 struct Note {
@@ -202,7 +188,6 @@ struct App {
     /// The database path, for a scan's own connection.
     database: PathBuf,
     mailbox: Mailbox,
-    engine: Engine,
     stats: Stats,
     /// The scanned folders.
     roots: Vec<PathBuf>,
@@ -218,17 +203,12 @@ struct App {
     tracks: Listing<Track>,
     albums: Listing<Album>,
     artists: Listing<Artist>,
-    /// The ids of the tracks to play, in order.
-    queue: Vec<i64>,
-    now: Option<Now>,
+    /// What the player said last; its position is as of `heard`.
+    playback: Playback,
+    heard: Instant,
     /// How far the running scan is.
     scan: Option<Progress>,
     note: Note,
-    /// Who gets a status line after every playback change.
-    subscribers: Vec<Sender<String>>,
-    /// The playback state the subscribers heard last: the track and whether
-    /// it is paused.
-    published: Option<(i64, bool)>,
 }
 
 /// Whether a key changed anything.
@@ -240,15 +220,7 @@ enum Handled {
 
 impl App {
     fn new(library: Library, database: PathBuf, mailbox: Mailbox) -> Result<Self> {
-        let volume = library
-            .setting(VOLUME)?
-            .and_then(|v| v.parse::<u8>().ok())
-            .map_or(1.0, |percent| f32::from(percent.min(100)) / 100.0);
-        let ended = mailbox.clone();
         let mut app = Self {
-            engine: Engine::new(volume, move |generation| {
-                ended.post(Wake::Ended(generation))
-            }),
             stats: library.stats()?,
             roots: library.roots()?,
             library,
@@ -262,12 +234,10 @@ impl App {
             tracks: Listing::default(),
             albums: Listing::default(),
             artists: Listing::default(),
-            queue: Vec::new(),
-            now: None,
+            playback: Playback::Stopped,
+            heard: Instant::now(),
             scan: None,
             note: Note::default(),
-            subscribers: Vec::new(),
-            published: None,
         };
         app.reload()?;
         Ok(app)
@@ -413,7 +383,7 @@ impl App {
     /// Plays the selected row: the listed tracks from the selected one, or
     /// the selected album or artist from its first track.
     fn play(&mut self) -> Result<()> {
-        let (queue, index) = match self.selected_scope() {
+        let (tracks, index) = match self.selected_scope() {
             Some(scope) => (
                 self.library.track_ids(&Filter {
                     scope: Some(&scope),
@@ -429,72 +399,58 @@ impl App {
                 )
             }
         };
-        self.queue = queue;
-        self.start(index)
-    }
-
-    /// Plays the queue from `index`, skipping what cannot be played.
-    fn start(&mut self, index: usize) -> Result<()> {
-        for index in index..self.queue.len() {
-            let Some(track) = self.library.track(self.queue[index])? else {
-                continue;
-            };
-            match self.engine.load(Path::new(&track.path)) {
-                Ok(()) => {
-                    self.now = Some(Now { index, track });
-                    return Ok(());
-                }
-                Err(e) => {
-                    self.note = Note {
-                        text: format!("{e:#}"),
-                        error: true,
-                    }
-                }
-            }
-        }
-        self.engine.stop();
-        self.now = None;
+        let status = control::play(tracks, index)?;
+        self.hear(status);
         Ok(())
     }
 
-    /// Plays the next track of the queue; after the last one playback stops.
-    fn next(&mut self) -> Result<()> {
-        match &self.now {
-            Some(now) => self.start(now.index + 1),
-            None => Ok(()),
+    /// Takes in what the player said.
+    fn hear(&mut self, status: Status) {
+        self.playback = status.playback;
+        self.heard = Instant::now();
+        if let Some(error) = status.error {
+            self.note = Note {
+                text: error,
+                error: true,
+            };
         }
     }
 
-    /// Restarts the track, or plays the previous one when it has just begun.
-    fn prev(&mut self) -> Result<()> {
-        match &self.now {
-            Some(now) if now.index > 0 && self.engine.position() < RESTART_AFTER => {
-                self.start(now.index - 1)
-            }
-            Some(_) => self.engine.seek(Duration::ZERO),
-            None => Ok(()),
+    /// Sends `request` to the player, while it has a track loaded to act on.
+    fn tell(&mut self, request: &Request) -> Result<()> {
+        if self.playback.loaded().is_some() {
+            let status = control::request(request)?;
+            self.hear(status);
+        }
+        Ok(())
+    }
+
+    /// Where playback is: where the player said it was, plus the time since
+    /// while the track plays.
+    fn position(&self) -> Duration {
+        match &self.playback {
+            Playback::Stopped => Duration::ZERO,
+            Playback::Paused(now) => Duration::from_millis(now.position_ms),
+            Playback::Playing(now) => (Duration::from_millis(now.position_ms)
+                + self.heard.elapsed())
+            .min(Duration::from_millis(now.duration_ms)),
         }
     }
 
     /// Seeks by `by` forward, or back with `back`, within the track.
-    fn seek_by(&self, by: Duration, back: bool) -> Result<()> {
-        let Some(now) = &self.now else {
+    fn seek_by(&mut self, by: Duration, back: bool) -> Result<()> {
+        let Some(now) = self.playback.loaded() else {
             return Ok(());
         };
-        let position = self.engine.position();
+        let position = self.position();
         let to = if back {
             position.saturating_sub(by)
         } else {
-            (position + by).min(Duration::from_millis(now.track.duration_ms))
+            (position + by).min(Duration::from_millis(now.duration_ms))
         };
-        self.engine.seek(to)
-    }
-
-    /// Changes the volume by `by` percent and remembers it.
-    fn turn_volume(&mut self, by: i8) -> Result<()> {
-        let percent = (volume_percent(&self.engine) + i16::from(by)).clamp(0, 100);
-        self.engine.set_volume(f32::from(percent) / 100.0);
-        self.library.set_setting(VOLUME, &percent.to_string())
+        self.tell(&Request::Seek {
+            ms: u64::try_from(to.as_millis()).unwrap_or(u64::MAX),
+        })
     }
 
     /// Flips the selected track's favorite mark.
@@ -572,15 +528,12 @@ impl App {
                 self.searched()
             }
             Msg::Rescan => self.rescan(),
-            Msg::Toggle => {
-                self.engine.toggle();
-                Ok(())
-            }
-            Msg::Next => self.next(),
-            Msg::Prev => self.prev(),
-            Msg::Seek(ms) => self
-                .engine
-                .seek(Duration::from_secs_f64(ms.max(0.0) / 1000.0)),
+            Msg::Toggle => self.tell(&Request::Toggle),
+            Msg::Next => self.tell(&Request::Next),
+            Msg::Prev => self.tell(&Request::Prev),
+            Msg::Seek(ms) => self.tell(&Request::Seek {
+                ms: ms.max(0.0) as u64,
+            }),
         }
     }
 
@@ -620,9 +573,10 @@ impl App {
                 Some("k") => self.step(-1)?,
                 Some("j") => self.step(1)?,
                 Some("p") => self.play()?,
-                Some(" ") => self.engine.toggle(),
-                Some("n") => self.next()?,
-                Some("b") => self.prev()?,
+                Some(" ") => self.tell(&Request::Toggle)?,
+                Some("s") => self.tell(&Request::Stop)?,
+                Some("n") => self.tell(&Request::Next)?,
+                Some("b") => self.tell(&Request::Prev)?,
                 Some("f") => self.favorite()?,
                 Some("F") => {
                     self.favorites = !self.favorites;
@@ -630,8 +584,8 @@ impl App {
                     self.show(Tab::Tracks)?;
                 }
                 Some("r") => self.rescan()?,
-                Some("-") => self.turn_volume(-5)?,
-                Some("=" | "+") => self.turn_volume(5)?,
+                Some("-") => self.tell(&Request::Volume { by: -5 })?,
+                Some("=" | "+") => self.tell(&Request::Volume { by: 5 })?,
                 _ => return Ok(Handled::No),
             },
         }
@@ -673,21 +627,7 @@ impl App {
     /// Applies what another thread reported.
     fn wake(&mut self, wake: Wake) -> Result<()> {
         match wake {
-            Wake::Control(request, reply) => {
-                match request {
-                    Request::Toggle => self.engine.toggle(),
-                    Request::Next => self.next()?,
-                    Request::Prev => self.prev()?,
-                    Request::Status | Request::Subscribe => {}
-                }
-                let heard = reply.send(self.status()).is_ok();
-                if heard && matches!(request, Request::Subscribe) {
-                    self.subscribers.push(reply);
-                }
-            }
-            // A report about a file that was replaced since is stale.
-            Wake::Ended(generation) if generation == self.engine.generation() => self.next()?,
-            Wake::Ended(_) => {}
+            Wake::Player(status) => self.hear(status?),
             Wake::Scanning(progress) => self.scan = Some(progress),
             Wake::Scanned(summary) => {
                 self.scan = None;
@@ -714,42 +654,11 @@ impl App {
         }
     }
 
-    /// The playback status as a JSON line.
-    fn status(&self) -> String {
-        match &self.now {
-			Some(now) => serde_json::json!({
-				"state": if self.engine.paused() { "paused" } else { "playing" },
-				"title": now.track.title,
-				"artist": now.track.artist,
-				"album": now.track.album,
-				"position_ms": u64::try_from(self.engine.position().as_millis()).unwrap_or(u64::MAX),
-				"duration_ms": now.track.duration_ms,
-			}),
-			None => serde_json::json!({ "state": "stopped" }),
-		}
-		.to_string()
-    }
-
-    /// Tells the subscribers when the track or its pause state changed.
-    fn publish(&mut self) {
-        let state = self
-            .now
-            .as_ref()
-            .map(|now| (now.track.id, self.engine.paused()));
-        if state != self.published {
-            self.published = state;
-            let status = self.status();
-            self.subscribers
-                .retain(|subscriber| subscriber.send(status.clone()).is_ok());
-        }
-    }
-
     /// How long the loop may wait before the transport's clock needs a
     /// redraw: until the next whole second of the playing track.
     fn tick(&self) -> Option<Duration> {
-        (self.now.is_some() && !self.engine.paused()).then(|| {
-            Duration::from_millis(1020 - u64::from(self.engine.position().subsec_millis()))
-        })
+        matches!(self.playback, Playback::Playing(_))
+            .then(|| Duration::from_millis(1020 - u64::from(self.position().subsec_millis())))
     }
 
     /// The whole screen.
@@ -760,7 +669,7 @@ impl App {
             nodes![self.head(), self.nav(), self.bar(), self.body()]
         };
         let mut dock: Vec<Node<Msg>> = Vec::new();
-        if let Some(now) = &self.now {
+        if let Some(now) = self.playback.loaded() {
             dock.push(self.transport(now).into());
         }
         dock.push(self.legend().into());
@@ -1001,12 +910,12 @@ impl App {
                     .mono(true)
                     .priority(5.0),
             );
-        let playing = self.now.as_ref().map(|now| now.track.id);
+        let playing = self.playback.loaded().map(|now| now.id);
         for (at, track) in self.tracks.rows.iter().enumerate() {
             let mut title = TextCell::new(track.title.as_str());
             if playing == Some(track.id) {
                 title = title
-                    .icon(if self.engine.paused() {
+                    .icon(if matches!(self.playback, Playback::Paused(_)) {
                         "pause"
                     } else {
                         "play"
@@ -1132,10 +1041,7 @@ impl App {
         facts = facts
             .item("Length", mono(clock(track.duration_ms)))
             .item("Format", mono(format));
-        let playing = self
-            .now
-            .as_ref()
-            .is_some_and(|now| now.track.id == track.id);
+        let playing = self.playback.loaded().is_some_and(|now| now.id == track.id);
         let actions = nodes![
             ui::button("Favorite")
                 .key("favorite")
@@ -1162,10 +1068,10 @@ impl App {
 
     /// The transport: previous, pause and next, what plays, where it is and
     /// the volume. The slider reads its milliseconds as a duration itself.
-    fn transport(&self, now: &Now) -> ui::Row<Msg> {
-        let paused = self.engine.paused();
-        let length = now.track.duration_ms as f64;
-        let position = (self.engine.position().as_secs_f64() * 1000.0).min(length);
+    fn transport(&self, now: &Loaded) -> ui::Row<Msg> {
+        let paused = matches!(self.playback, Playback::Paused(_));
+        let length = now.duration_ms as f64;
+        let position = (self.position().as_secs_f64() * 1000.0).min(length);
         let buttons = ui::buttons()
             .key("keys")
             .label("Playback")
@@ -1198,9 +1104,9 @@ impl App {
                     .on_click(Msg::Next),
             );
         let what = ui::text(spans![
-            ui::span(now.track.title.as_str()).style("strong"),
+            ui::span(now.title.as_str()).style("strong"),
             "   ",
-            ui::span(or(&now.track.artist, "Unknown artist")).style("muted"),
+            ui::span(or(&now.artist, "Unknown artist")).style("muted"),
         ])
         .key("what")
         .grow(1.0)
@@ -1216,8 +1122,7 @@ impl App {
             .basis(0.0)
             .on_change(|change| Msg::Seek(change.value.as_f64().unwrap_or(0.0)));
         let volume =
-            ui::text(ui::span(format!("Volume {}%", volume_percent(&self.engine))).style("muted"))
-                .key("volume");
+            ui::text(ui::span(format!("Volume {}%", now.volume)).style("muted")).key("volume");
         ui::row()
             .key("transport")
             .gap("md")
@@ -1257,6 +1162,8 @@ impl App {
                 muted(" play  "),
                 key("space"),
                 muted(" pause  "),
+                key("s"),
+                muted(" stop  "),
                 key("b"),
                 key("n"),
                 muted(" skip  "),
@@ -1357,11 +1264,6 @@ fn artist_detail(artist: &Artist) -> ui::Col<Msg> {
     details(&artist.name, "Artist", collection("Play all"), facts)
 }
 
-/// The engine's volume in percent.
-fn volume_percent(engine: &Engine) -> i16 {
-    (engine.volume() * 100.0).round() as i16
-}
-
 /// `value`, or `fallback` when a tag is missing.
 fn or<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     if value.is_empty() { fallback } else { value }
@@ -1427,10 +1329,18 @@ pub fn run() -> Result<()> {
         .context("this terminal's input cannot be interrupted")?;
     let (tx, rx) = mpsc::channel();
     let mailbox = Mailbox { tx, waker };
-    let _server = control::serve({
+    thread::spawn({
         let mailbox = mailbox.clone();
-        move |request, reply| mailbox.post(Wake::Control(request, reply))
-    })?;
+        move || {
+            let lost = control::follow(|status| {
+                mailbox.post(Wake::Player(Ok(status)));
+                Ok(())
+            });
+            if let Err(e) = lost {
+                mailbox.post(Wake::Player(Err(e)));
+            }
+        }
+    });
     let mut app = App::new(library, database, mailbox)?;
     let surface = session.open(SurfaceOptions::screen().title("Clio").font(Font::Sans))?;
     let mut searching = false;
@@ -1442,7 +1352,6 @@ pub fn run() -> Result<()> {
                 searching = app.searching;
                 session.focus(surface, searching.then_some(SEARCH))?;
             }
-            app.publish();
         }
         changed = match session.next(app.tick())? {
             // The clock ticked, or another thread posted.

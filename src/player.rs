@@ -44,7 +44,7 @@ impl Engine {
             None => {
                 let mut device = DeviceSinkBuilder::open_default_sink()
                     .context("cannot open the audio output")?;
-                // Its drop message would land in the pane.
+                // Its drop message would end every log.
                 device.log_on_drop(false);
                 self.device.insert(device)
             }
