@@ -53,6 +53,8 @@ pub enum Request {
     Volume { by: i8 },
     /// Unload the track and forget the queue.
     Stop,
+    /// Stop playback and shut down the daemon.
+    Shutdown,
     /// Report the status.
     Status,
     /// Report the status now and after every playback change.
@@ -125,6 +127,21 @@ pub struct Loaded {
     pub volume: u8,
 }
 
+/// Where to send the status. A shutdown owns its connection so the daemon
+/// can answer directly after teardown, without racing its socket thread.
+pub enum Reply {
+    Status(Sender<Status>),
+    Shutdown(ShutdownReply),
+}
+
+pub struct ShutdownReply(UnixStream);
+
+impl ShutdownReply {
+    pub fn send(mut self, status: &Status) -> io::Result<()> {
+        writeln!(self.0, "{}", serde_json::to_string(status)?)
+    }
+}
+
 /// The listening socket; dropping it removes the socket file.
 pub struct Server {
     path: PathBuf,
@@ -137,9 +154,8 @@ impl Drop for Server {
 }
 
 /// Listens on the control socket. Every request reaches `handle` on a
-/// connection's thread, with the sender of its status lines: the connection
-/// closes when the sender is dropped.
-pub fn serve(handle: impl Fn(Request, Sender<Status>) + Send + Sync + 'static) -> Result<Server> {
+/// connection's thread, with its reply destination.
+pub fn serve(handle: impl Fn(Request, Reply) + Send + Sync + 'static) -> Result<Server> {
     let path = paths::socket()?;
     let listener = match UnixListener::bind(&path) {
         Ok(listener) => listener,
@@ -167,15 +183,19 @@ pub fn serve(handle: impl Fn(Request, Sender<Status>) + Send + Sync + 'static) -
 }
 
 /// Reads one request from `stream` and writes the status lines it gets.
-fn answer(mut stream: UnixStream, handle: &impl Fn(Request, Sender<Status>)) -> io::Result<()> {
+fn answer(mut stream: UnixStream, handle: &impl Fn(Request, Reply)) -> io::Result<()> {
     let mut line = String::new();
     BufReader::new(&stream).read_line(&mut line)?;
     let request = match serde_json::from_str(&line) {
         Ok(request) => request,
         Err(e) => return writeln!(stream, "{}", serde_json::json!({ "error": e.to_string() })),
     };
+    if matches!(request, Request::Shutdown) {
+        handle(request, Reply::Shutdown(ShutdownReply(stream)));
+        return Ok(());
+    }
     let (tx, rx) = mpsc::channel();
-    handle(request, tx);
+    handle(request, Reply::Status(tx));
     for status in rx {
         writeln!(stream, "{}", serde_json::to_string(&status)?)?;
     }
@@ -196,7 +216,10 @@ fn send(stream: &mut UnixStream, request: &Request) -> Result<()> {
 /// Sends `request` over `stream` and returns the status line that answers
 /// it.
 fn ask(mut stream: UnixStream, request: &Request) -> Result<Status> {
-    stream.set_read_timeout(Some(ANSWER))?;
+    // Shutdown waits for teardown, including any outstanding scrobbles.
+    if !matches!(request, Request::Shutdown) {
+        stream.set_read_timeout(Some(ANSWER))?;
+    }
     send(&mut stream, request)?;
     let mut line = String::new();
     BufReader::new(stream)
@@ -209,6 +232,22 @@ fn ask(mut stream: UnixStream, request: &Request) -> Result<Status> {
 /// it. Fails when no daemon runs: then nothing is playing.
 pub fn request(request: &Request) -> Result<Status> {
     ask(connect()?, request)
+}
+
+/// Shuts down the running daemon, if any, without starting one.
+pub fn stop_daemon() -> Result<()> {
+    let path = paths::socket()?;
+    let stream = match UnixStream::connect(&path) {
+        Ok(stream) => stream,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot connect to {}", path.display())),
+    };
+    if let Some(error) = ask(stream, &Request::Shutdown)?.error {
+        bail!("the daemon did not accept shutdown: {error}");
+    }
+    Ok(())
 }
 
 /// Plays `tracks` from the one at `index`, starting a daemon when none

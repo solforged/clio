@@ -63,6 +63,7 @@ usage:
   clio watch                         print the status as JSON at every playback change
   clio daemon                        play in the background; the browser starts one
                                      when asked to play
+  clio daemon stop                   stop the daemon and wait for it to shut down
 ";
 
 fn main() -> ExitCode {
@@ -121,6 +122,7 @@ fn run() -> Result<()> {
         }
         ["watch"] => control::watch(),
         ["daemon"] => daemon::run(),
+        ["daemon", "stop"] => control::stop_daemon(),
         ["help" | "--help" | "-h"] => {
             print!("{USAGE}");
             Ok(())

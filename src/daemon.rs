@@ -1,7 +1,7 @@
 //! The player daemon: the process that plays. It owns the queue and the
 //! audio engine, so playback outlasts the pane that started it. The browser
-//! starts one when asked to play; it ends once nothing is loaded and nobody
-//! has asked it anything for a while.
+//! starts one when asked to play; it ends when asked to shut down or once
+//! nothing is loaded and nobody has asked it anything for a while.
 //!
 //! One thread owns the state. The control socket's threads, the audio
 //! thread and the downloads reach it through a channel of [`Event`]s. What
@@ -19,7 +19,7 @@ use anyhow::Result;
 
 use crate::{
     cache,
-    control::{self, Loaded, Playback, Request, Status},
+    control::{self, Loaded, Playback, Reply, Request, ShutdownReply, Status},
     library::{Library, Track},
     paths,
     player::Engine,
@@ -37,8 +37,8 @@ const LINGER: Duration = Duration::from_secs(5);
 
 /// What reaches the daemon's loop from other threads.
 enum Event {
-    /// A request on the control socket, and where its status lines go.
-    Request(Request, Sender<Status>),
+    /// A request on the control socket, and where to send its status.
+    Request(Request, Reply),
     /// The file loaded at this engine generation played to its end.
     Ended(u64),
     /// The download begun in this turn is over: here is the file, or why
@@ -237,7 +237,7 @@ impl Player {
             Request::Prev => self.prev(),
             Request::Seek { ms } => self.engine.seek(Duration::from_millis(ms)),
             Request::Volume { by } => self.turn_volume(by),
-            Request::Stop => {
+            Request::Stop | Request::Shutdown => {
                 self.stop();
                 Ok(())
             }
@@ -310,8 +310,9 @@ impl Player {
         }
     }
 
-    /// Applies `event` and tells whoever is to hear of it.
-    fn handle(&mut self, event: Event) {
+    /// Applies `event` and tells whoever is to hear of it. A shutdown
+    /// defers its reply until teardown is complete.
+    fn handle(&mut self, event: Event) -> Option<(ShutdownReply, Status)> {
         match event {
             Event::Request(request, reply) => {
                 let subscribes = matches!(request, Request::Subscribe);
@@ -321,8 +322,13 @@ impl Player {
                 if changes {
                     self.publish(&status);
                 }
-                if reply.send(status).is_ok() && subscribes {
-                    self.subscribers.push(reply);
+                match reply {
+                    Reply::Status(reply) => {
+                        if reply.send(status).is_ok() && subscribes {
+                            self.subscribers.push(reply);
+                        }
+                    }
+                    Reply::Shutdown(reply) => return Some((reply, status)),
                 }
             }
             // A report about a file that was replaced since is stale.
@@ -348,11 +354,11 @@ impl Player {
                 self.publish(&status);
             }
         }
+        None
     }
 }
 
-/// Runs the daemon: until nothing is loaded and no request has come for a
-/// while.
+/// Runs the daemon until asked to shut down or it has been idle for a while.
 pub fn run() -> Result<()> {
     let library = Library::open(&paths::database()?)?;
     let volume = library
@@ -383,21 +389,28 @@ pub fn run() -> Result<()> {
         subscribers: Vec::new(),
         scrobbler,
     };
-    loop {
+    let shutdown = loop {
         let event = if player.now.is_some() {
             events.recv().ok()
         } else {
             events.recv_timeout(LINGER).ok()
         };
         let Some(event) = event else {
-            break;
+            break None;
         };
-        player.handle(event);
-    }
-    // No request finds the daemon any more. The scrobbler still does what
-    // it was told: with the player gone, that is all it will be told.
-    drop(server);
+        if let Some(reply) = player.handle(event) {
+            break Some(reply);
+        }
+    };
+    // Idle exit frees the socket immediately. On explicit shutdown, keep it
+    // until cleanup is complete so a new daemon cannot start during teardown.
+    let server = shutdown.is_some().then_some(server);
+    drop(events);
     drop(player);
     let _ = scrobbling.join();
+    drop(server);
+    if let Some((reply, status)) = shutdown {
+        let _ = reply.send(&status);
+    }
     Ok(())
 }
