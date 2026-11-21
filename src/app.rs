@@ -26,6 +26,7 @@ use crate::{
     control::{self, Loaded, Playback, Request, Status},
     jellyfin::Jellyfin,
     library::{Album, Artist, Filter, Library, PAGE, Scope, Stats, Track},
+    listenbrainz::Playlist,
     musicbrainz::{Candidate, MusicBrainz, Release},
     paths,
     retag::Written,
@@ -33,8 +34,10 @@ use crate::{
 };
 
 mod artwork;
+mod foryou;
 mod review;
 
+use foryou::ForYou;
 use review::Review;
 
 /// The search field's node id: region `main`, row `bar`, key `search`.
@@ -62,6 +65,10 @@ enum Wake {
     Release(u64, Result<Release>),
     /// A review's tags were written, and the folders scanned again.
     Tagged(Written, Result<Summary>),
+    /// ListenBrainz answered the For you tab: the playlists it made,
+    Playlists(Result<Vec<Playlist>>),
+    /// or, to a question of this number, one of them with its recordings.
+    Playlist(u64, Result<Playlist>),
 }
 
 /// Hands [`Wake`]s to the browser's loop from any thread.
@@ -123,18 +130,22 @@ enum Msg {
     WriteTags,
     /// The review's "Back".
     Back,
+    /// The opened playlist's chip: back to the playlists.
+    Playlists,
 }
 
-/// A listing of the library, one per tab.
+/// A listing, one per tab: three of the library, and what ListenBrainz
+/// made for the user.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tab {
     Tracks,
     Albums,
     Artists,
+    ForYou,
 }
 
 impl Tab {
-    const ALL: [Self; 3] = [Self::Tracks, Self::Albums, Self::Artists];
+    const ALL: [Self; 4] = [Self::Tracks, Self::Albums, Self::Artists, Self::ForYou];
 
     /// The tab id.
     const fn id(self) -> &'static str {
@@ -142,12 +153,16 @@ impl Tab {
             Self::Tracks => "tracks",
             Self::Albums => "albums",
             Self::Artists => "artists",
+            Self::ForYou => "foryou",
         }
     }
 
     /// What its rows are, plural.
     const fn noun(self) -> &'static str {
-        self.id()
+        match self {
+            Self::ForYou => "playlists",
+            _ => self.id(),
+        }
     }
 
     /// The next tab, or the previous one with `back`, wrapping around.
@@ -249,8 +264,10 @@ struct App {
     musicbrainz: Arc<MusicBrainz>,
     /// The album whose tags are reviewed, in place of the listings.
     review: Option<Review>,
-    /// How many questions the reviews have asked MusicBrainz.
+    /// How many questions were asked of MusicBrainz and ListenBrainz.
     asked: u64,
+    /// What the For you tab shows.
+    foryou: ForYou,
 }
 
 /// Whether a key changed anything.
@@ -286,6 +303,7 @@ impl App {
             musicbrainz: Arc::new(MusicBrainz::new()),
             review: None,
             asked: 0,
+            foryou: ForYou::default(),
         };
         app.reload()?;
         Ok(app)
@@ -319,6 +337,8 @@ impl App {
                 let page = self.artists.clamp(total);
                 self.artists.show(self.library.artists(&self.query, page)?);
             }
+            // The library may have got what a playlist recommends.
+            Tab::ForYou => self.foryou.find(&self.library)?,
         }
         Ok(())
     }
@@ -333,6 +353,11 @@ impl App {
             Tab::Tracks => of(&self.tracks),
             Tab::Albums => of(&self.albums),
             Tab::Artists => of(&self.artists),
+            // What ListenBrainz sent is on one page.
+            Tab::ForYou => {
+                let (selected, rows) = self.foryou.place();
+                (0, 1, selected, rows)
+            }
         }
     }
 
@@ -342,6 +367,7 @@ impl App {
             Tab::Tracks => (&mut self.tracks.page, &mut self.tracks.selected),
             Tab::Albums => (&mut self.albums.page, &mut self.albums.selected),
             Tab::Artists => (&mut self.artists.page, &mut self.artists.selected),
+            Tab::ForYou => return self.foryou.select(selected),
         };
         *at = page;
         *row = selected;
@@ -389,6 +415,11 @@ impl App {
     /// Shows `tab`.
     fn show(&mut self, tab: Tab) -> Result<()> {
         self.tab = tab;
+        if tab == Tab::ForYou {
+            // There is nothing to search in what ListenBrainz made.
+            self.searching = false;
+            self.ask_for_you()?;
+        }
         self.reload()
     }
 
@@ -403,7 +434,7 @@ impl App {
     /// The album or artist selected in the shown tab.
     fn selected_scope(&self) -> Option<Scope> {
         match self.tab {
-            Tab::Tracks => None,
+            Tab::Tracks | Tab::ForYou => None,
             Tab::Albums => self.albums.current().map(|a| Scope::Album {
                 album: a.album.clone(),
                 album_artist: a.album_artist.clone(),
@@ -416,7 +447,7 @@ impl App {
     }
 
     /// Enter on the selected row: plays a track, shows the tracks of an album
-    /// or an artist.
+    /// or an artist, opens a playlist.
     fn open(&mut self) -> Result<()> {
         let Some(scope) = self.selected_scope() else {
             return self.play();
@@ -429,8 +460,12 @@ impl App {
     }
 
     /// Plays the selected row: the listed tracks from the selected one, or
-    /// the selected album or artist from its first track.
+    /// the selected album or artist from its first track. A playlist is
+    /// opened first.
     fn play(&mut self) -> Result<()> {
+        if self.tab == Tab::ForYou {
+            return self.open_for_you();
+        }
         let (tracks, index) = match self.selected_scope() {
             Some(scope) => (
                 self.library.track_ids(&Filter {
@@ -632,6 +667,10 @@ impl App {
                 self.review = None;
                 Ok(())
             }
+            Msg::Playlists => {
+                self.foryou.close();
+                Ok(())
+            }
         }
     }
 
@@ -658,6 +697,7 @@ impl App {
             return self.search_key(key);
         }
         match key.name.as_str() {
+            "escape" if self.tab == Tab::ForYou => self.foryou.close(),
             "escape" if self.scope.is_some() => self.update(Msg::Unscope)?,
             "escape" if !self.query.is_empty() => self.update(Msg::ClearSearch)?,
             "tab" => self.show(self.tab.turn(key.shift))?,
@@ -670,7 +710,7 @@ impl App {
             "right" => self.seek_by(SEEK_STEP, false)?,
             _ => match key.typed() {
                 Some("q") => return Ok(Handled::Quit),
-                Some("/") => self.searching = true,
+                Some("/") if self.tab != Tab::ForYou => self.searching = true,
                 Some("k") => self.step(-1)?,
                 Some("j") => self.step(1)?,
                 Some("p") => self.play()?,
@@ -755,6 +795,8 @@ impl App {
             Wake::Candidates(question, found) => self.candidates(question, found)?,
             Wake::Release(question, release) => self.release(question, release)?,
             Wake::Tagged(written, scanned) => self.tagged(&written, scanned)?,
+            Wake::Playlists(found) => self.playlists(found)?,
+            Wake::Playlist(question, found) => self.playlist(question, found)?,
         }
         Ok(())
     }
@@ -905,12 +947,19 @@ impl App {
             .tab("tracks", "Tracks")
             .tab("albums", "Albums")
             .tab("artists", "Artists")
+            .tab("foryou", "For you")
             .on_select(|id| Msg::Tab(id.to_owned()))
     }
 
     /// The toolbar: the search field, the scope chip and the favorites
-    /// filter of the Tracks tab, and the pager.
+    /// filter of the Tracks tab, and the pager. The For you tab has its own.
     fn bar(&self) -> ui::Row<Msg> {
+        let (page, total) = match self.tab {
+            Tab::Tracks => (self.tracks.page, self.tracks.total),
+            Tab::Albums => (self.albums.page, self.albums.total),
+            Tab::Artists => (self.artists.page, self.artists.total),
+            Tab::ForYou => return self.for_you_bar(),
+        };
         let mut bar = ui::row().key("bar").gap("md").align("center").child(
             ui::input()
                 .key("search")
@@ -956,11 +1005,6 @@ impl App {
                     .on_select(|id| Msg::Favorites(id == "favorites")),
             );
         }
-        let (page, total) = match self.tab {
-            Tab::Tracks => (self.tracks.page, self.tracks.total),
-            Tab::Albums => (self.albums.page, self.albums.total),
-            Tab::Artists => (self.artists.page, self.artists.total),
-        };
         if total > PAGE {
             bar = bar.child(
                 ui::pager()
@@ -999,6 +1043,7 @@ impl App {
                     .current()
                     .map(|a| artist_detail(a).key("detail").into()),
             ),
+            Tab::ForYou => self.for_you(),
         };
         let mut panes: Vec<Node<Msg>> = nodes![table];
         if let Some(detail) = detail {
@@ -1054,18 +1099,8 @@ impl App {
                     .mono(true)
                     .priority(5.0),
             );
-        let playing = self.playback.loaded().map(|now| now.id);
         for (at, track) in self.tracks.rows.iter().enumerate() {
-            let mut title = TextCell::new(track.title.as_str());
-            if playing == Some(track.id) {
-                title = title
-                    .icon(if matches!(self.playback, Playback::Paused(_)) {
-                        "pause"
-                    } else {
-                        "play"
-                    })
-                    .tone(Tone::Accent);
-            }
+            let title = self.marked(TextCell::new(track.title.as_str()), track.id);
             // A favorite wears a dot under the star: a star glyph is cut in a
             // column one character wide.
             let mut favorite = TextCell::new("");
@@ -1082,6 +1117,17 @@ impl App {
             );
         }
         table
+    }
+
+    /// `title` with the mark of what plays, when track `id` is that.
+    fn marked(&self, title: TextCell, id: i64) -> TextCell {
+        if self.playback.loaded().is_none_or(|now| now.id != id) {
+            return title;
+        }
+        let paused = matches!(self.playback, Playback::Paused(_));
+        title
+            .icon(if paused { "pause" } else { "play" })
+            .tone(Tone::Accent)
     }
 
     /// The albums table.

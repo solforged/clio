@@ -50,16 +50,21 @@ usage:
                                      release RELEASE (default: the best match) would
                                      change in the tags of ALBUM's files
   clio tag --write ALBUM RELEASE     write those tags into the files
-  clio listenbrainz COMMAND...       scrobble to ListenBrainz; COMMAND prints the user
-                                     token, and runs when clio needs it
+  clio listenbrainz COMMAND...       connect a ListenBrainz account: listens go to it,
+                                     and the For you tab shows what it recommends;
+                                     COMMAND prints the user token, and runs when clio
+                                     needs it
   clio lastfm authorize COMMAND...   have a Last.fm user approve an API account, and
                                      print the session key that comes of it; COMMAND
                                      prints the account's API key and shared secret
   clio lastfm COMMAND...             scrobble to Last.fm; COMMAND prints the API key,
                                      the shared secret and the session key
-  clio listenbrainz|lastfm --off     stop scrobbling there
+  clio listenbrainz|lastfm --off     disconnect that account
   clio listens                       print the last listens, and where each has yet
                                      to go
+  clio foryou [PLAYLIST]             print the playlists ListenBrainz made for the
+                                     connected account, or the recordings of PLAYLIST
+                                     with a * before each one the library has
   clio ctl toggle|next|prev|stop|status
                                      control the player; prints its status as JSON
   clio watch                         print the status as JSON at every playback change
@@ -116,6 +121,8 @@ fn run() -> Result<()> {
             Ok(())
         }
         ["listens"] => listens(),
+        ["foryou"] => foryou(None),
+        ["foryou", playlist] if !playlist.starts_with('-') => foryou(Some(playlist)),
         ["ctl", name] => {
             let request =
                 Request::named(name).with_context(|| format!("unknown command {name:?}"))?;
@@ -289,5 +296,34 @@ fn listens() -> Result<()> {
         }
         println!();
     }
+    Ok(())
+}
+
+/// `clio foryou`: prints the playlists ListenBrainz made for the connected
+/// account, the newest first, or the recordings of `playlist` with a `*`
+/// before each one the library has.
+fn foryou(playlist: Option<&str>) -> Result<()> {
+    let library = Library::open(&paths::database()?)?;
+    let account = ListenBrainz::open(&library, None)?
+        .context("no ListenBrainz account is connected: `clio listenbrainz COMMAND...`")?;
+    let Some(id) = playlist else {
+        for playlist in account.playlists()? {
+            println!("{}  {}", playlist.id, playlist.title);
+        }
+        return Ok(());
+    };
+    let playlist = account.playlist(id)?;
+    let finder = library.finder()?;
+    let mut here = 0;
+    println!("{}", playlist.title);
+    for recording in &playlist.recordings {
+        let found = finder
+            .find(&recording.id, &recording.artist, &recording.title)
+            .is_some();
+        here += usize::from(found);
+        let mark = if found { '*' } else { ' ' };
+        println!("{mark} {} — {}", recording.artist, recording.title);
+    }
+    println!("{here} of {} are in the library", playlist.recordings.len());
     Ok(())
 }

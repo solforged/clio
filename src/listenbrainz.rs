@@ -1,5 +1,6 @@
-//! ListenBrainz as a place for listens: <https://listenbrainz.org> keeps a
-//! user's listening history in the open.
+//! ListenBrainz as a place for listens and a source of recommendations:
+//! <https://listenbrainz.org> keeps a user's listening history in the open,
+//! and makes playlists from it.
 //!
 //! The user token is not stored. The settings keep a command that prints it,
 //! run when the first request of a run needs it.
@@ -7,7 +8,7 @@
 use std::{env, time::Duration};
 
 use anyhow::{Context, Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     AGENT,
@@ -16,7 +17,7 @@ use crate::{
     secret,
 };
 
-/// The setting holding the token command, as a JSON list.
+/// The setting holding the connected account.
 const SETTING: &str = "listenbrainz";
 
 /// What the service is called.
@@ -32,14 +33,102 @@ const ROOT_VAR: &str = "CLIO_LISTENBRAINZ_API";
 /// How long the server may take over one request.
 const ANSWER: Duration = Duration::from_secs(20);
 
+/// A connected account, as the settings keep it.
+#[derive(Deserialize, PartialEq, Serialize)]
+struct Account {
+    /// The account's name: what the server made for it is asked for by name.
+    user: String,
+    /// The command that prints the user token, with its arguments.
+    token_command: Vec<String>,
+}
+
 /// A connected account.
 pub struct ListenBrainz {
-    /// The command that prints the user token.
-    command: Vec<String>,
-    /// The `Authorization` header, once the command has run.
+    account: Account,
+    /// The `Authorization` header, once the token command has run.
     authorization: Option<String>,
     root: String,
     agent: ureq::Agent,
+}
+
+/// A playlist the server made for an account.
+#[derive(Clone, Debug)]
+pub struct Playlist {
+    /// Its id at the server.
+    pub id: String,
+    pub title: String,
+    /// What is in it, in its order; nothing in a listing of playlists.
+    pub recordings: Vec<Recording>,
+}
+
+/// One recording of a playlist. What the server does not know is empty.
+#[derive(Clone, Debug)]
+pub struct Recording {
+    /// Its id at MusicBrainz.
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: Option<u64>,
+}
+
+/// The playlists made for an account, as the server lists them.
+#[derive(Deserialize)]
+struct Listed {
+    playlists: Vec<Wrapped>,
+}
+
+/// How the server hands over a playlist.
+#[derive(Deserialize)]
+struct Wrapped {
+    playlist: Jspf,
+}
+
+/// A playlist in JSPF, the format the server writes playlists in:
+/// <https://musicbrainz.org/doc/jspf>.
+#[derive(Deserialize)]
+struct Jspf {
+    /// Where the playlist is: `https://listenbrainz.org/playlist/ID`.
+    identifier: String,
+    title: String,
+    #[serde(default)]
+    track: Vec<JspfTrack>,
+}
+
+#[derive(Deserialize)]
+struct JspfTrack {
+    /// Where the recording is: `https://musicbrainz.org/recording/ID`.
+    identifier: Vec<String>,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    creator: String,
+    #[serde(default)]
+    album: String,
+    /// In milliseconds.
+    duration: Option<u64>,
+}
+
+impl From<Jspf> for Playlist {
+    fn from(jspf: Jspf) -> Self {
+        let recordings = jspf.track.into_iter().map(|track| Recording {
+            id: track
+                .identifier
+                .first()
+                .map(|url| id(url))
+                .unwrap_or_default()
+                .to_owned(),
+            title: track.title,
+            artist: track.creator,
+            album: track.album,
+            duration_ms: track.duration,
+        });
+        Self {
+            id: id(&jspf.identifier).to_owned(),
+            title: jspf.title,
+            recordings: recordings.collect(),
+        }
+    }
 }
 
 /// What the server says of a token.
@@ -114,7 +203,7 @@ impl<'a> Payload<'a> {
 }
 
 impl ListenBrainz {
-    fn new(command: Vec<String>) -> Self {
+    fn new(account: Account) -> Self {
         let config = ureq::Agent::config_builder()
             .user_agent(AGENT)
             .timeout_global(Some(ANSWER))
@@ -122,7 +211,7 @@ impl ListenBrainz {
             .http_status_as_error(false)
             .build();
         Self {
-            command,
+            account,
             authorization: None,
             root: env::var(ROOT_VAR).unwrap_or_else(|_| ROOT.to_owned()),
             agent: config.into(),
@@ -135,18 +224,21 @@ impl ListenBrainz {
         let Some(setting) = library.setting(SETTING)? else {
             return Ok(None);
         };
-        let command: Vec<String> =
+        let account: Account =
             serde_json::from_str(&setting).context("the listenbrainz setting is damaged")?;
         Ok(Some(match held {
-            Some(held) if held.command == command => held,
-            _ => Self::new(command),
+            Some(held) if held.account == account => held,
+            _ => Self::new(account),
         }))
     }
 
     /// Connects `library` to the account whose user token `command` prints,
     /// once the server knows the token, and returns the account's name.
     pub fn connect(library: &Library, command: &[&str]) -> Result<String> {
-        let mut service = Self::new(command.iter().map(|&arg| arg.to_owned()).collect());
+        let mut service = Self::new(Account {
+            user: String::new(),
+            token_command: command.iter().map(|&arg| arg.to_owned()).collect(),
+        });
         let url = format!("{}/1/validate-token", service.root);
         let authorization = service.authorization()?;
         let validity: Validity = service
@@ -156,12 +248,12 @@ impl ListenBrainz {
             .call()
             .and_then(|mut answer| answer.body_mut().read_json())
             .with_context(|| format!("GET {url}"))?;
-        let name = validity
+        service.account.user = validity
             .user_name
             .filter(|_| validity.valid)
             .context("ListenBrainz does not know the token")?;
-        library.set_setting(SETTING, &serde_json::to_string(&service.command)?)?;
-        Ok(name)
+        library.set_setting(SETTING, &serde_json::to_string(&service.account)?)?;
+        Ok(service.account.user)
     }
 
     /// Disconnects `library`: no listen goes to the account any more, and
@@ -176,7 +268,7 @@ impl ListenBrainz {
         if let Some(header) = &self.authorization {
             return Ok(header.clone());
         }
-        let header = format!("Token {}", secret::read(&self.command)?);
+        let header = format!("Token {}", secret::read(&self.account.token_command)?);
         Ok(self.authorization.insert(header).clone())
     }
 
@@ -197,10 +289,7 @@ impl ListenBrainz {
         if status == 200 {
             return Ok(Answer::Taken);
         }
-        let why = answer
-            .body_mut()
-            .read_json::<Refusal>()
-            .map_or_else(|_| "no reason given".to_owned(), |refusal| refusal.error);
+        let why = why(&mut answer);
         // 400 is the server's word for a submission it cannot read; any
         // other may pass: a token set right, a server back up.
         if status == 400 {
@@ -209,6 +298,73 @@ impl ListenBrainz {
             bail!("POST {url}: {status}: {why}")
         }
     }
+
+    /// The account's name.
+    pub fn user(&self) -> &str {
+        &self.account.user
+    }
+
+    /// The playlists the server made for the account, the newest first, each
+    /// without its recordings: jams of a day and of a week, a week's
+    /// exploration, a year's discoveries. Anyone may read them, so no token
+    /// goes along. The server lists the 25 newest.
+    pub fn playlists(&self) -> Result<Vec<Playlist>> {
+        let user = segment(&self.account.user);
+        let listed: Listed = self.get(&format!("/1/user/{user}/playlists/createdfor"))?;
+        let playlists = listed.playlists.into_iter();
+        Ok(playlists.map(|wrapped| wrapped.playlist.into()).collect())
+    }
+
+    /// The playlist `id` with its recordings.
+    pub fn playlist(&self, id: &str) -> Result<Playlist> {
+        let wrapped: Wrapped = self.get(&format!("/1/playlist/{}", segment(id)))?;
+        Ok(wrapped.playlist.into())
+    }
+
+    /// The server's JSON answer to a GET of `path`.
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let url = format!("{}{path}", self.root);
+        let mut answer = self
+            .agent
+            .get(&url)
+            .call()
+            .with_context(|| format!("GET {url}"))?;
+        let status = answer.status().as_u16();
+        if status != 200 {
+            bail!("GET {url}: {status}: {}", why(&mut answer));
+        }
+        answer
+            .body_mut()
+            .read_json()
+            .with_context(|| format!("GET {url}"))
+    }
+}
+
+/// Why the server did not take a request, as its answer says.
+fn why(answer: &mut ureq::http::Response<ureq::Body>) -> String {
+    answer
+        .body_mut()
+        .read_json::<Refusal>()
+        .map_or_else(|_| "no reason given".to_owned(), |refusal| refusal.error)
+}
+
+/// The id at the end of `url`: `https://musicbrainz.org/recording/ID`.
+fn id(url: &str) -> &str {
+    url.rsplit('/').next().unwrap_or_default()
+}
+
+/// `name` as one segment of a URL's path: a byte that is not a letter, a
+/// digit or one of `-._~` goes as `%` and its two hex digits.
+fn segment(name: &str) -> String {
+    let mut segment = String::new();
+    for byte in name.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            segment.push(char::from(byte));
+        } else {
+            segment.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    segment
 }
 
 impl Service for ListenBrainz {

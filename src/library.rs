@@ -1,5 +1,6 @@
 //! The library database: scanned tracks with their tags, the scanned roots,
 //! the settings, and the listens with what each service has yet to get.
+//! A [`Finder`] tells which of its tracks someone else's recording is.
 //!
 //! Scanned columns are rewritten by every scan. `favorite` is the user's: a
 //! scan of files leaves it alone, and a server's track takes the server's.
@@ -243,6 +244,24 @@ pub struct Filter<'a> {
     pub scope: Option<&'a Scope>,
 }
 
+/// Finds the library's tracks by what someone else says of a recording.
+#[derive(Debug, Default)]
+pub struct Finder {
+    /// Tracks by the id of their recording at MusicBrainz.
+    recordings: HashMap<String, i64>,
+    /// Tracks by their artist and title, both as [`fold`] reads them.
+    names: HashMap<(String, String), i64>,
+}
+
+impl Finder {
+    /// The track of recording `id`, else one by `artist` with the title
+    /// `title`, whatever the case and the punctuation of the two.
+    pub fn find(&self, id: &str, artist: &str, title: &str) -> Option<i64> {
+        let named = || self.names.get(&(fold(artist), fold(title)));
+        self.recordings.get(id).or_else(named).copied()
+    }
+}
+
 /// A connection to the library database.
 pub struct Library {
     conn: Connection,
@@ -349,6 +368,30 @@ impl Library {
         ))?;
         let rows = stmt.query_map([album, album_artist], track)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// What finds the tracks the library has now. Of two tracks alike, the
+    /// file is found, not the server's track.
+    pub fn finder(&self) -> Result<Finder> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, recording_id, artist, title FROM tracks
+			 ORDER BY remote_id IS NOT NULL, id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut finder = Finder::default();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if let Some(recording) = row.get::<_, Option<String>>(1)? {
+                finder.recordings.entry(recording).or_insert(id);
+            }
+            let artist = fold(&row.get::<_, String>(2)?);
+            let title = fold(&row.get::<_, String>(3)?);
+            // A name without a letter or a digit tells no track from another.
+            if !artist.is_empty() && !title.is_empty() {
+                finder.names.entry((artist, title)).or_insert(id);
+            }
+        }
+        Ok(finder)
     }
 
     /// Page `page` (from 0) of the albums whose name or artist holds `query`.
@@ -658,6 +701,15 @@ fn count(row: &Row, at: usize) -> rusqlite::Result<u64> {
     Ok(n.max(0).cast_unsigned())
 }
 
+/// `text` as names are compared: its letters and digits in lower case, so
+/// that `Don’t Stop` and `don't stop` read the same.
+fn fold(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 /// A [`Listen`] from the [`LISTEN_COLUMNS`] of a row, the first of them at
 /// `from`.
 fn listen(row: &Row, from: usize) -> rusqlite::Result<Listen> {
@@ -774,4 +826,72 @@ fn limit(page: u64, sql: &mut String, args: &mut Vec<Value>) {
     args.push(Value::Integer(page.saturating_mul(PAGE).cast_signed()));
     let n = args.len();
     let _ = write!(sql, " LIMIT ?{} OFFSET ?{n}", n - 1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A library of tracks, each given as artist, title, recording id and
+    /// whether it is a server's.
+    fn library(tracks: &[(&str, &str, Option<&str>, bool)]) -> Library {
+        let mut library = Library::open(Path::new(":memory:")).unwrap();
+        let scanned = tracks.iter().enumerate();
+        let scanned = scanned.map(|(at, &(artist, title, recording, remote))| Scanned {
+            path: format!("/music/{at}.mp3"),
+            mtime: 0,
+            size: 0,
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            album: String::new(),
+            album_artist: artist.to_owned(),
+            genre: String::new(),
+            year: None,
+            track_no: None,
+            disc_no: None,
+            duration_ms: 200_000,
+            format: "MP3",
+            bitrate_kbps: None,
+            sample_rate: None,
+            remote_id: remote.then(|| at.to_string()),
+            recording_id: recording.map(str::to_owned),
+            favorite: None,
+        });
+        library.store(&scanned.collect::<Vec<_>>()).unwrap();
+        library
+    }
+
+    #[test]
+    fn a_recording_is_found_by_its_id_and_else_by_its_artist_and_title() {
+        let library = library(&[
+            ("The Sword", "Barael's Blade", None, false),
+            ("Rush", "Xanadu (live)", Some("id-of-xanadu"), false),
+            ("Rush", "Xanadu", None, false),
+        ]);
+        let finder = library.finder().unwrap();
+        assert_eq!(finder.find("id-of-xanadu", "Rush", "Xanadu"), Some(2));
+        assert_eq!(finder.find("another", "Rush", "Xanadu"), Some(3));
+        assert_eq!(
+            finder.find("another", "the sword", "Barael’s Blade"),
+            Some(1)
+        );
+        assert_eq!(finder.find("another", "Rush", "Limelight"), None);
+    }
+
+    #[test]
+    fn of_two_tracks_alike_the_file_is_found() {
+        let library = library(&[
+            ("Air", "Alone in Kyoto", None, true),
+            ("Air", "Alone in Kyoto", None, false),
+        ]);
+        let finder = library.finder().unwrap();
+        assert_eq!(finder.find("another", "Air", "Alone in Kyoto"), Some(2));
+    }
+
+    #[test]
+    fn a_title_without_a_letter_or_a_digit_finds_nothing() {
+        let library = library(&[("Sigur Rós", "( )", None, false)]);
+        let finder = library.finder().unwrap();
+        assert_eq!(finder.find("another", "Sigur Rós", "…"), None);
+    }
 }
