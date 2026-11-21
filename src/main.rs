@@ -17,7 +17,7 @@ mod scrobble;
 mod secret;
 
 use std::{
-    env,
+    env, fmt,
     io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
@@ -53,6 +53,40 @@ fn grouped(n: u64) -> String {
 fn counted(n: u64, noun: &str) -> String {
     format!("{} {noun}{}", grouped(n), if n == 1 { "" } else { "s" })
 }
+
+/// Why a command ends early: nobody reads what it prints any more, as after
+/// `clio listens | head`. Nothing went wrong, so `main` reports nothing.
+#[derive(Debug)]
+struct ReaderLeft;
+
+impl fmt::Display for ReaderLeft {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("nobody reads the output any more")
+    }
+}
+
+/// The exit status of a command its reader left: the one a shell gives a
+/// command that the signal of a closed pipe ended, 128 and the signal's 13.
+const CUT_SHORT: u8 = 128 + 13;
+
+/// Prints `line` to standard output and sends it off at once, as the reader
+/// of `clio watch` waits on every line. `println!` panics when that fails;
+/// this hands the failure back, as `ReaderLeft` when the reader has gone.
+fn say_line(line: fmt::Arguments<'_>) -> Result<()> {
+    let mut out = io::stdout().lock();
+    match writeln!(out, "{line}").and_then(|()| out.flush()) {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => bail!(ReaderLeft),
+        printed => Ok(printed?),
+    }
+}
+
+/// `println!` for what a command prints: `say!("{n} tracks")?`.
+macro_rules! say {
+    ($($arg:tt)*) => {
+        $crate::say_line(format_args!($($arg)*))
+    };
+}
+pub(crate) use say;
 
 const USAGE: &str = "\
 usage:
@@ -90,12 +124,12 @@ usage:
   clio watch                         print the status as JSON at every playback change
   clio daemon                        play in the background; the browser starts one
                                      when asked to play
-  clio daemon stop                   stop the daemon and wait for it to shut down
-";
+  clio daemon stop                   stop the daemon and wait for it to shut down";
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.is::<ReaderLeft>() => ExitCode::from(CUT_SHORT),
         Err(e) => {
             eprintln!("clio: {e:#}");
             ExitCode::FAILURE
@@ -112,33 +146,28 @@ fn run() -> Result<()> {
         ["jellyfin", url, user, key_command @ ..] if !key_command.is_empty() => {
             let library = Library::open(&paths::database()?)?;
             Jellyfin::connect(&library, url, user, key_command)?;
-            println!("Connected to {url} as {user}; `clio scan` lists its tracks");
-            Ok(())
+            say!("Connected to {url} as {user}; `clio scan` lists its tracks")
         }
         ["tag", "--write", album, release] => tag(album, Some(release), true),
         ["tag", album] => tag(album, None, false),
         ["tag", album, release] => tag(album, Some(release), false),
         ["listenbrainz", "--off"] => {
             ListenBrainz::disconnect(&Library::open(&paths::database()?)?)?;
-            println!("No listen goes to ListenBrainz any more");
-            Ok(())
+            say!("No listen goes to ListenBrainz any more")
         }
         ["listenbrainz", command @ ..] if !command.is_empty() => {
             let name = ListenBrainz::connect(&Library::open(&paths::database()?)?, command)?;
-            println!("Scrobbling to ListenBrainz as {name}");
-            Ok(())
+            say!("Scrobbling to ListenBrainz as {name}")
         }
         ["lastfm", "--off"] => {
             LastFm::disconnect(&Library::open(&paths::database()?)?)?;
-            println!("No listen goes to Last.fm any more");
-            Ok(())
+            say!("No listen goes to Last.fm any more")
         }
         ["lastfm", "authorize", command @ ..] if !command.is_empty() => authorize(command),
         ["lastfm", command @ ..] if !command.is_empty() => {
             let library = Library::open(&paths::database()?)?;
             let name = LastFm::connect(&library, command).context("Last.fm")?;
-            println!("Scrobbling to Last.fm as {name}");
-            Ok(())
+            say!("Scrobbling to Last.fm as {name}")
         }
         ["listens"] => listens(),
         ["duplicates"] => duplicates(),
@@ -147,16 +176,12 @@ fn run() -> Result<()> {
         ["ctl", name] => {
             let request =
                 Request::named(name).with_context(|| format!("unknown command {name:?}"))?;
-            println!("{}", serde_json::to_string(&control::request(&request)?)?);
-            Ok(())
+            say!("{}", serde_json::to_string(&control::request(&request)?)?)
         }
         ["watch"] => control::watch(),
         ["daemon"] => daemon::run(),
         ["daemon", "stop"] => control::stop_daemon(),
-        ["help" | "--help" | "-h"] => {
-            print!("{USAGE}");
-            Ok(())
-        }
+        ["help" | "--help" | "-h"] => say!("{USAGE}"),
         _ => bail!("unknown arguments\n{USAGE}"),
     }
 }
@@ -191,16 +216,16 @@ fn scan(dirs: &[&str]) -> Result<()> {
     if live {
         let _ = write!(err, "\r\x1b[K");
     }
-    println!("Scanned {}", summary.line());
+    say!("Scanned {}", summary.line())?;
     let copies = library.stats()?.duplicates;
     if copies > 0 {
-        println!(
+        say!(
             "{} left out of the listings as copies: `clio duplicates` lists them",
             counted(copies, "file")
-        );
+        )?;
     }
     for (path, why) in &summary.failed {
-        println!("  {}: {why}", path.display());
+        say!("  {}: {why}", path.display())?;
     }
     Ok(())
 }
@@ -233,12 +258,12 @@ fn tag(album: &str, release: Option<&str>, write: bool) -> Result<()> {
         "{} has no files here: its tags are its server's",
         chosen.album
     );
-    println!(
+    say!(
         "{} — {}: {}",
         chosen.album,
         chosen.album_artist,
         counted(files.len() as u64, "file")
-    );
+    )?;
 
     let musicbrainz = MusicBrainz::new();
     let id = match release {
@@ -246,9 +271,9 @@ fn tag(album: &str, release: Option<&str>, write: bool) -> Result<()> {
         None => {
             let candidates =
                 musicbrainz.search(&chosen.album, &chosen.album_artist, files.len())?;
-            println!("Releases at MusicBrainz:");
+            say!("Releases at MusicBrainz:")?;
             for c in &candidates {
-                println!(
+                say!(
                     "  {}  {} — {}  [{} {} {}, {}]",
                     c.id,
                     c.title,
@@ -257,7 +282,7 @@ fn tag(album: &str, release: Option<&str>, write: bool) -> Result<()> {
                     c.country,
                     c.status,
                     counted(c.tracks as u64, "track")
-                );
+                )?;
             }
             let first = candidates.first().context("MusicBrainz finds none")?;
             first.id.clone()
@@ -271,36 +296,37 @@ fn tag(album: &str, release: Option<&str>, write: bool) -> Result<()> {
     } else {
         "are tracks"
     };
-    println!(
+    say!(
         "{} — {} ({}): {matched} of {} {are} of it",
         release.title,
         release.artist,
         release.id,
         counted(matches.len() as u64, "file")
-    );
+    )?;
     for found in &matches {
         let name = found.track.path.rsplit('/').next().unwrap_or_default();
         if found.tags.is_none() {
-            println!("  {name}: no track like it");
+            say!("  {name}: no track like it")?;
             continue;
         }
-        println!("  {name}  ({:.0}% alike)", found.fit * 100.0);
+        say!("  {name}  ({:.0}% alike)", found.fit * 100.0)?;
         for change in found.changes() {
-            println!("    {}: {:?} → {:?}", change.tag, change.from, change.to);
+            say!("    {}: {:?} → {:?}", change.tag, change.from, change.to)?;
         }
     }
     if write {
         let written = retag::write(&matches);
-        for (path, why) in &written.failed {
-            println!("  {}: {why}", path.display());
-        }
-        // The library takes the new tags from the files.
+        // The library takes the new tags from the files, before anything
+        // more is printed: a reader that has left ends the command there.
         let roots = library.roots()?;
         scan::scan(&mut library, &roots, |_| {})?;
-        println!(
+        for (path, why) in &written.failed {
+            say!("  {}: {why}", path.display())?;
+        }
+        say!(
             "Wrote the tags of {}",
             counted(written.files as u64, "file")
-        );
+        )?;
     }
     Ok(())
 }
@@ -309,16 +335,15 @@ fn tag(album: &str, release: Option<&str>, write: bool) -> Result<()> {
 /// browser, and prints the session key that comes of it.
 fn authorize(command: &[&str]) -> Result<()> {
     let (name, session) = LastFm::authorize(command, |address| {
-        println!("Approve the API account at\n  {address}\nthen press Enter here.");
+        say!("Approve the API account at\n  {address}\nthen press Enter here.")?;
         io::stdin().read_line(&mut String::new())?;
         Ok(())
     })
     .context("Last.fm")?;
-    println!(
+    say!(
         "Approved by {name}. The session key is\n  {session}\nKeep it with the other two: \
          `clio lastfm COMMAND...` takes a command that prints all three."
-    );
-    Ok(())
+    )
 }
 
 /// `clio listens`: prints the last listens, the newest first, and the
@@ -332,11 +357,16 @@ fn listens() -> Result<()> {
         } else {
             &listen.artist
         };
-        print!("{}  {artist} — {}", logged.at, listen.title);
-        if !logged.waiting.is_empty() {
-            print!("  (not yet at {})", logged.waiting);
+        if logged.waiting.is_empty() {
+            say!("{}  {artist} — {}", logged.at, listen.title)?;
+        } else {
+            say!(
+                "{}  {artist} — {}  (not yet at {})",
+                logged.at,
+                listen.title,
+                logged.waiting
+            )?;
         }
-        println!();
     }
     Ok(())
 }
@@ -347,25 +377,23 @@ fn duplicates() -> Result<()> {
     let library = Library::open(&paths::database()?)?;
     let copies = library.duplicates()?;
     if copies.is_empty() {
-        println!("The library has no track twice");
-        return Ok(());
+        return say!("The library has no track twice");
     }
     let mut shown = "";
     for copy in &copies {
         // The copies of one track come together.
         if copy.shown != shown {
             shown = &copy.shown;
-            println!("{} — {}\n  listed  {shown}", copy.artist, copy.title);
+            say!("{} — {}\n  listed  {shown}", copy.artist, copy.title)?;
         }
-        println!("  copy    {}", copy.path);
+        say!("  copy    {}", copy.path)?;
     }
     let bytes: u64 = copies.iter().map(|copy| copy.size).sum();
-    println!(
+    say!(
         "{} left out of the listings, {} MB",
         counted(copies.len() as u64, "file"),
         grouped((bytes + 500_000) / 1_000_000)
-    );
-    Ok(())
+    )
 }
 
 /// `clio foryou`: prints the playlists ListenBrainz made for the connected
@@ -377,22 +405,21 @@ fn foryou(playlist: Option<&str>) -> Result<()> {
         .context("no ListenBrainz account is connected: `clio listenbrainz COMMAND...`")?;
     let Some(id) = playlist else {
         for playlist in account.playlists()? {
-            println!("{}  {}", playlist.id, playlist.title);
+            say!("{}  {}", playlist.id, playlist.title)?;
         }
         return Ok(());
     };
     let playlist = account.playlist(id)?;
     let finder = library.finder()?;
     let mut here = 0;
-    println!("{}", playlist.title);
+    say!("{}", playlist.title)?;
     for recording in &playlist.recordings {
         let found = finder
             .find(&recording.id, &recording.artist, &recording.title)
             .is_some();
         here += usize::from(found);
         let mark = if found { '*' } else { ' ' };
-        println!("{mark} {} — {}", recording.artist, recording.title);
+        say!("{mark} {} — {}", recording.artist, recording.title)?;
     }
-    println!("{here} of {} are in the library", playlist.recordings.len());
-    Ok(())
+    say!("{here} of {} are in the library", playlist.recordings.len())
 }

@@ -31,6 +31,7 @@ use crate::{
     musicbrainz::{Candidate, MusicBrainz, Release},
     paths,
     retag::Written,
+    say,
     scan::{self, Progress, Summary},
 };
 
@@ -1716,24 +1717,23 @@ pub fn run() -> Result<()> {
 /// Prints the library's totals and first tracks as plain text.
 fn print(library: &Library) -> Result<()> {
     let stats = library.stats()?;
-    println!(
+    say!(
         "{}, {}, {}, {}",
         counted(stats.tracks, "track"),
         counted(stats.albums, "album"),
         counted(stats.artists, "artist"),
         hours(stats.duration_ms)
-    );
+    )?;
     for track in library.tracks(&Filter::default(), 0)? {
-        println!(
+        say!(
             "{}  {} \u{2014} {}",
             clock(track.duration_ms),
             or(&track.artist, "Unknown artist"),
             track.title
-        );
+        )?;
     }
     if stats.tracks > PAGE {
-        println!("\u{2026} {} more", grouped(stats.tracks - PAGE));
+        say!("\u{2026} {} more", grouped(stats.tracks - PAGE))?;
     }
-    println!("The browser needs a terminal that speaks TSP (Tern).");
-    Ok(())
+    say!("The browser needs a terminal that speaks TSP (Tern).")
 }

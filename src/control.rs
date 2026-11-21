@@ -22,7 +22,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::paths;
+use crate::{paths, say};
 
 /// How long a command's answer may take: an output device that sleeps is
 /// slow to open.
@@ -323,10 +323,5 @@ pub fn watch() -> Result<()> {
         let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
         std::process::exit(0);
     });
-    let mut out = io::stdout().lock();
-    follow(|status| {
-        writeln!(out, "{}", serde_json::to_string(&status)?)?;
-        out.flush()?;
-        Ok(())
-    })
+    follow(|status| say!("{}", serde_json::to_string(&status)?))
 }
