@@ -80,6 +80,8 @@ usage:
   clio listenbrainz|lastfm --off     disconnect that account
   clio listens                       print the last listens, and where each has yet
                                      to go
+  clio duplicates                    print the tracks the library has several files
+                                     of: the file the listings show, and its copies
   clio foryou [PLAYLIST]             print the playlists ListenBrainz made for the
                                      connected account, or the recordings of PLAYLIST
                                      with a * before each one the library has
@@ -139,6 +141,7 @@ fn run() -> Result<()> {
             Ok(())
         }
         ["listens"] => listens(),
+        ["duplicates"] => duplicates(),
         ["foryou"] => foryou(None),
         ["foryou", playlist] if !playlist.starts_with('-') => foryou(Some(playlist)),
         ["ctl", name] => {
@@ -189,6 +192,13 @@ fn scan(dirs: &[&str]) -> Result<()> {
         let _ = write!(err, "\r\x1b[K");
     }
     println!("Scanned {}", summary.line());
+    let copies = library.stats()?.duplicates;
+    if copies > 0 {
+        println!(
+            "{} left out of the listings as copies: `clio duplicates` lists them",
+            counted(copies, "file")
+        );
+    }
     for (path, why) in &summary.failed {
         println!("  {}: {why}", path.display());
     }
@@ -328,6 +338,33 @@ fn listens() -> Result<()> {
         }
         println!();
     }
+    Ok(())
+}
+
+/// `clio duplicates`: prints the tracks the library has several files of:
+/// under each, the file the listings show and the copies they leave out.
+fn duplicates() -> Result<()> {
+    let library = Library::open(&paths::database()?)?;
+    let copies = library.duplicates()?;
+    if copies.is_empty() {
+        println!("The library has no track twice");
+        return Ok(());
+    }
+    let mut shown = "";
+    for copy in &copies {
+        // The copies of one track come together.
+        if copy.shown != shown {
+            shown = &copy.shown;
+            println!("{} — {}\n  listed  {shown}", copy.artist, copy.title);
+        }
+        println!("  copy    {}", copy.path);
+    }
+    let bytes: u64 = copies.iter().map(|copy| copy.size).sum();
+    println!(
+        "{} left out of the listings, {} MB",
+        counted(copies.len() as u64, "file"),
+        grouped((bytes + 500_000) / 1_000_000)
+    );
     Ok(())
 }
 

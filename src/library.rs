@@ -4,6 +4,9 @@
 //!
 //! Scanned columns are rewritten by every scan. `favorite` is the user's: a
 //! scan of files leaves it alone, and a server's track takes the server's.
+//!
+//! A track the library has several files of is one track: the listings show
+//! one of the files, and the others are its copies, marked by every scan.
 
 use std::{
     collections::HashMap,
@@ -18,7 +21,11 @@ use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter, typ
 /// Rows per page of a listing.
 pub const PAGE: u64 = 100;
 
-/// The schema, version 3.
+/// How far apart the lengths of two files of one track may be: one encoder
+/// pads the end of a track, another does not.
+const SAME_LENGTH_MS: u64 = 2000;
+
+/// The schema, version 4.
 const SCHEMA: &str = "
 CREATE TABLE tracks (
 	id           INTEGER PRIMARY KEY,
@@ -39,7 +46,8 @@ CREATE TABLE tracks (
 	sample_rate  INTEGER,
 	favorite     INTEGER NOT NULL DEFAULT 0,
 	remote_id    TEXT,
-	recording_id TEXT
+	recording_id TEXT,
+	duplicate_of INTEGER
 );
 CREATE INDEX tracks_by_album
 	ON tracks (album_artist COLLATE NOCASE, album COLLATE NOCASE, disc_no, track_no);
@@ -60,7 +68,7 @@ CREATE TABLE unsent (
 	listen  INTEGER NOT NULL REFERENCES listens (id),
 	PRIMARY KEY (service, listen)
 ) WITHOUT ROWID;
-PRAGMA user_version = 3;
+PRAGMA user_version = 4;
 ";
 
 /// What turns a version 1 database into version 2: a track may be a server's.
@@ -93,10 +101,18 @@ CREATE TABLE unsent (
 PRAGMA user_version = 3;
 ";
 
+/// What turns version 3 into version 4: a file may be a copy of another.
+/// Which files are is not SQL's to say: `open` marks them after this step.
+const FROM_3: &str = "
+ALTER TABLE tracks ADD COLUMN duplicate_of INTEGER;
+PRAGMA user_version = 4;
+";
+
 /// The columns of a [`Track`], in the order [`track`] reads them.
 const TRACK_COLUMNS: &str = "id, path, title, artist, album, genre, year, track_no, disc_no, \
                              duration_ms, format, bitrate_kbps, sample_rate, favorite, remote_id, \
-                             album_artist, recording_id";
+                             album_artist, recording_id, (SELECT shown.path FROM tracks shown \
+                             WHERE shown.id = tracks.duplicate_of)";
 
 /// The columns of a [`Listen`], in the order [`listen`] reads them.
 const LISTEN_COLUMNS: &str =
@@ -133,6 +149,9 @@ pub struct Track {
     pub album_artist: String,
     /// The recording's id at MusicBrainz, when the file's tags name it.
     pub recording_id: Option<String>,
+    /// The file the listings show in this one's place, when this one is a
+    /// copy of it.
+    pub copy_of: Option<String>,
 }
 
 /// What a scan read about one track: from a file's tags, or from a server's
@@ -214,7 +233,40 @@ pub struct Artist {
     pub duration_ms: u64,
 }
 
-/// The library's totals.
+/// A file the listings leave out, beside the copy of it they show.
+#[derive(Debug)]
+pub struct Duplicate {
+    pub artist: String,
+    pub title: String,
+    /// The file the listings show.
+    pub shown: String,
+    /// The file they leave out.
+    pub path: String,
+    /// How many bytes that file takes.
+    pub size: u64,
+}
+
+/// What tells two files of the same names apart: a length, and numbers.
+struct Numbers {
+    id: i64,
+    duration_ms: u64,
+    track_no: Option<u32>,
+    disc_no: Option<u32>,
+}
+
+impl Numbers {
+    /// Whether `other`, a file of the same names, is the same track.
+    fn same(&self, other: &Self) -> bool {
+        // Numbers say otherwise when both files have one and the two differ.
+        let differ = |a: Option<u32>, b: Option<u32>| a.zip(b).is_some_and(|(a, b)| a != b);
+        self.duration_ms.abs_diff(other.duration_ms) <= SAME_LENGTH_MS
+            && !differ(self.track_no, other.track_no)
+            && !differ(self.disc_no, other.disc_no)
+    }
+}
+
+/// The library's totals. A track the library has several files of counts
+/// once.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
     pub tracks: u64,
@@ -222,6 +274,8 @@ pub struct Stats {
     pub artists: u64,
     pub favorites: u64,
     pub duration_ms: u64,
+    /// The files the other totals leave out: copies of the tracks counted.
+    pub duplicates: u64,
 }
 
 /// A part of the library the tracks listing is narrowed to.
@@ -233,13 +287,24 @@ pub enum Scope {
     Artist(String),
 }
 
+/// Which of the tracks a listing takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Pick {
+    /// Every track, once.
+    #[default]
+    All,
+    /// The favorites.
+    Favorites,
+    /// The files the other two leave out: copies of the tracks they list.
+    Duplicates,
+}
+
 /// Which tracks a listing shows.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Filter<'a> {
     /// Words to find in the title, artist or album; blank matches all.
     pub query: &'a str,
-    /// Only favorites.
-    pub favorites: bool,
+    pub pick: Pick,
     /// Only this album or artist.
     pub scope: Option<&'a Scope>,
 }
@@ -279,30 +344,38 @@ impl Library {
         // Each step brings the database one version on.
         let steps: &[&str] = match version {
             0 => &[SCHEMA],
-            1 => &[FROM_1, FROM_2],
-            2 => &[FROM_2],
-            3 => &[],
+            1 => &[FROM_1, FROM_2, FROM_3],
+            2 => &[FROM_2, FROM_3],
+            3 => &[FROM_3],
+            4 => &[],
             newer => anyhow::bail!(
-                "{} has schema version {newer}; this clio reads version 3",
+                "{} has schema version {newer}; this clio reads version 4",
                 path.display()
             ),
         };
         for step in steps {
             conn.execute_batch(&format!("BEGIN;{step}COMMIT;"))?;
         }
-        Ok(Self { conn })
+        let mut library = Self { conn };
+        // A library from before version 4 has its copies yet to be marked.
+        if (1..4).contains(&version) {
+            library.mark_duplicates()?;
+        }
+        Ok(library)
     }
 
     /// The library's totals.
     pub fn stats(&self) -> Result<Stats> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*),
-			        (SELECT COUNT(*) FROM (SELECT 1 FROM tracks WHERE album <> ''
+			        (SELECT COUNT(*) FROM (SELECT 1 FROM tracks
+			                               WHERE album <> '' AND duplicate_of IS NULL
 			                               GROUP BY album, album_artist)),
 			        COUNT(DISTINCT NULLIF(album_artist, '')),
 			        COALESCE(SUM(favorite), 0),
-			        COALESCE(SUM(duration_ms), 0)
-			 FROM tracks",
+			        COALESCE(SUM(duration_ms), 0),
+			        (SELECT COUNT(*) FROM tracks WHERE duplicate_of IS NOT NULL)
+			 FROM tracks WHERE duplicate_of IS NULL",
             [],
             |row| {
                 Ok(Stats {
@@ -311,6 +384,7 @@ impl Library {
                     artists: count(row, 2)?,
                     favorites: count(row, 3)?,
                     duration_ms: count(row, 4)?,
+                    duplicates: count(row, 5)?,
                 })
             },
         )?)
@@ -374,7 +448,8 @@ impl Library {
     /// file is found, not the server's track.
     pub fn finder(&self) -> Result<Finder> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT id, recording_id, artist, title FROM tracks
+            // A copy stands for the file the listings show.
+            "SELECT COALESCE(duplicate_of, id), recording_id, artist, title FROM tracks
 			 ORDER BY remote_id IS NOT NULL, id",
         )?;
         let mut rows = stmt.query([])?;
@@ -463,10 +538,13 @@ impl Library {
             .query_row(params_from_iter(args), |row| count(row, 0))?)
     }
 
-    /// Marks track `id` as a favorite, or not.
+    /// Marks track `id` as a favorite, or not. The mark is the track's:
+    /// every file of it takes it.
     pub fn set_favorite(&self, id: i64, favorite: bool) -> Result<()> {
         self.conn.execute(
-            "UPDATE tracks SET favorite = ?2 WHERE id = ?1",
+            "UPDATE tracks SET favorite = ?2
+			 WHERE COALESCE(duplicate_of, id) =
+			       (SELECT COALESCE(duplicate_of, id) FROM tracks WHERE id = ?1)",
             params![id, favorite],
         )?;
         Ok(())
@@ -592,17 +670,104 @@ impl Library {
     }
 
     /// Forgets the tracks `ids`: their files, or their server's items, are
-    /// gone.
+    /// gone. The copies of a forgotten file are no longer left out.
     pub fn forget(&mut self, ids: &[i64]) -> Result<()> {
         let tx = self.conn.transaction()?;
         {
-            let mut stmt = tx.prepare_cached("DELETE FROM tracks WHERE id = ?1")?;
+            let mut delete = tx.prepare_cached("DELETE FROM tracks WHERE id = ?1")?;
+            let mut show =
+                tx.prepare_cached("UPDATE tracks SET duplicate_of = NULL WHERE duplicate_of = ?1")?;
             for id in ids {
-                stmt.execute([id])?;
+                delete.execute([id])?;
+                show.execute([id])?;
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Marks the files the library has more than once. Files are one track
+    /// when their artists, titles and albums read the same, whatever their
+    /// case and punctuation, their lengths are within [`SAME_LENGTH_MS`],
+    /// and neither their track nor their disc numbers say otherwise. A file
+    /// without an artist or a title is no copy: there is too little to know
+    /// it by. A server's track is never one either.
+    ///
+    /// The listings show one file of a track: a favorite before the others,
+    /// then the one of the highest bitrate, then the first by path. The
+    /// others are its copies, and take its favorite mark, so that the mark
+    /// outlives the file.
+    pub fn mark_duplicates(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            // The file to show of a track comes before its copies.
+            let mut stmt = tx.prepare_cached(
+                "SELECT id, artist, title, album, duration_ms, track_no, disc_no, duplicate_of
+				 FROM tracks WHERE remote_id IS NULL
+				 ORDER BY favorite DESC, bitrate_kbps DESC, path",
+            )?;
+            let mut rows = stmt.query([])?;
+            // The files shown so far, by their names.
+            let mut shown: HashMap<[String; 3], Vec<Numbers>> = HashMap::new();
+            let mut changed: Vec<(i64, Option<i64>)> = Vec::new();
+            while let Some(row) = rows.next()? {
+                let name = |at| row.get::<_, String>(at).map(|name| fold(&name));
+                let names = [name(1)?, name(2)?, name(3)?];
+                let file = Numbers {
+                    id: row.get(0)?,
+                    duration_ms: count(row, 4)?,
+                    track_no: row.get(5)?,
+                    disc_no: row.get(6)?,
+                };
+                let (id, was) = (file.id, row.get::<_, Option<i64>>(7)?);
+                let copy_of = if names[0].is_empty() || names[1].is_empty() {
+                    None
+                } else {
+                    let shown = shown.entry(names).or_default();
+                    let first = shown.iter().find(|other| other.same(&file));
+                    let copy_of = first.map(|other| other.id);
+                    if copy_of.is_none() {
+                        shown.push(file);
+                    }
+                    copy_of
+                };
+                if copy_of != was {
+                    changed.push((id, copy_of));
+                }
+            }
+            let mut mark =
+                tx.prepare_cached("UPDATE tracks SET duplicate_of = ?2 WHERE id = ?1")?;
+            for (id, copy_of) in changed {
+                mark.execute(params![id, copy_of])?;
+            }
+        }
+        tx.execute(
+            "UPDATE tracks SET favorite =
+				(SELECT shown.favorite FROM tracks shown WHERE shown.id = tracks.duplicate_of)
+			 WHERE duplicate_of IS NOT NULL",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The files the listings leave out, by the file shown in their place.
+    pub fn duplicates(&self) -> Result<Vec<Duplicate>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT shown.artist, shown.title, shown.path, copy.path, copy.size
+			 FROM tracks copy JOIN tracks shown ON shown.id = copy.duplicate_of
+			 ORDER BY shown.path, copy.path",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Duplicate {
+                artist: row.get(0)?,
+                title: row.get(1)?,
+                shown: row.get(2)?,
+                path: row.get(3)?,
+                size: count(row, 4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Records `listen`, to be sent to each of `services`.
@@ -744,6 +909,7 @@ fn track(row: &Row) -> rusqlite::Result<Track> {
         remote_id: row.get(14)?,
         album_artist: row.get(15)?,
         recording_id: row.get(16)?,
+        copy_of: row.get(17)?,
     })
 }
 
@@ -767,7 +933,11 @@ fn pattern(query: &str) -> Option<Value> {
 
 /// Appends the WHERE clause of `filter` and its arguments.
 fn track_filter(filter: &Filter, sql: &mut String, args: &mut Vec<Value>) {
-    sql.push_str(" WHERE 1");
+    sql.push_str(match filter.pick {
+        Pick::All => " WHERE duplicate_of IS NULL",
+        Pick::Favorites => " WHERE duplicate_of IS NULL AND favorite",
+        Pick::Duplicates => " WHERE duplicate_of IS NOT NULL",
+    });
     if let Some(like) = pattern(filter.query) {
         args.push(like);
         let n = args.len();
@@ -776,9 +946,6 @@ fn track_filter(filter: &Filter, sql: &mut String, args: &mut Vec<Value>) {
             " AND (title LIKE ?{n} ESCAPE '\\' OR artist LIKE ?{n} ESCAPE '\\' OR album LIKE ?{n} \
 			 ESCAPE '\\')"
         );
-    }
-    if filter.favorites {
-        sql.push_str(" AND favorite");
     }
     match filter.scope {
         Some(Scope::Album {
@@ -800,7 +967,7 @@ fn track_filter(filter: &Filter, sql: &mut String, args: &mut Vec<Value>) {
 
 /// Appends the WHERE clause of an albums listing and its arguments.
 fn album_filter(query: &str, sql: &mut String, args: &mut Vec<Value>) {
-    sql.push_str(" WHERE album <> ''");
+    sql.push_str(" WHERE album <> '' AND duplicate_of IS NULL");
     if let Some(like) = pattern(query) {
         args.push(like);
         let n = args.len();
@@ -813,7 +980,7 @@ fn album_filter(query: &str, sql: &mut String, args: &mut Vec<Value>) {
 
 /// Appends the WHERE clause of an artists listing and its arguments.
 fn artist_filter(query: &str, sql: &mut String, args: &mut Vec<Value>) {
-    sql.push_str(" WHERE album_artist <> ''");
+    sql.push_str(" WHERE album_artist <> '' AND duplicate_of IS NULL");
     if let Some(like) = pattern(query) {
         args.push(like);
         let _ = write!(sql, " AND album_artist LIKE ?{} ESCAPE '\\'", args.len());
@@ -832,13 +999,10 @@ fn limit(page: u64, sql: &mut String, args: &mut Vec<Value>) {
 mod tests {
     use super::*;
 
-    /// A library of tracks, each given as artist, title, recording id and
-    /// whether it is a server's.
-    fn library(tracks: &[(&str, &str, Option<&str>, bool)]) -> Library {
-        let mut library = Library::open(Path::new(":memory:")).unwrap();
-        let scanned = tracks.iter().enumerate();
-        let scanned = scanned.map(|(at, &(artist, title, recording, remote))| Scanned {
-            path: format!("/music/{at}.mp3"),
+    /// A file by `artist` called `title`, 200 seconds long.
+    fn file(path: &str, artist: &str, title: &str) -> Scanned {
+        Scanned {
+            path: path.to_owned(),
             mtime: 0,
             size: 0,
             title: title.to_owned(),
@@ -853,20 +1017,40 @@ mod tests {
             format: "MP3",
             bitrate_kbps: None,
             sample_rate: None,
-            remote_id: remote.then(|| at.to_string()),
-            recording_id: recording.map(str::to_owned),
+            remote_id: None,
+            recording_id: None,
             favorite: None,
-        });
-        library.store(&scanned.collect::<Vec<_>>()).unwrap();
+        }
+    }
+
+    /// A library of `files`, their ids counted from 1, with the copies
+    /// among them marked.
+    fn library(files: Vec<Scanned>) -> Library {
+        let mut library = Library::open(Path::new(":memory:")).unwrap();
+        library.store(&files).unwrap();
+        library.mark_duplicates().unwrap();
         library
+    }
+
+    /// The paths of the tracks `pick` lists.
+    fn listed(library: &Library, pick: Pick) -> Vec<String> {
+        let filter = Filter {
+            pick,
+            ..Filter::default()
+        };
+        let tracks = library.tracks(&filter, 0).unwrap();
+        tracks.into_iter().map(|track| track.path).collect()
     }
 
     #[test]
     fn a_recording_is_found_by_its_id_and_else_by_its_artist_and_title() {
-        let library = library(&[
-            ("The Sword", "Barael's Blade", None, false),
-            ("Rush", "Xanadu (live)", Some("id-of-xanadu"), false),
-            ("Rush", "Xanadu", None, false),
+        let library = library(vec![
+            file("/1.mp3", "The Sword", "Barael's Blade"),
+            Scanned {
+                recording_id: Some("id-of-xanadu".to_owned()),
+                ..file("/2.mp3", "Rush", "Xanadu (live)")
+            },
+            file("/3.mp3", "Rush", "Xanadu"),
         ]);
         let finder = library.finder().unwrap();
         assert_eq!(finder.find("id-of-xanadu", "Rush", "Xanadu"), Some(2));
@@ -880,9 +1064,12 @@ mod tests {
 
     #[test]
     fn of_two_tracks_alike_the_file_is_found() {
-        let library = library(&[
-            ("Air", "Alone in Kyoto", None, true),
-            ("Air", "Alone in Kyoto", None, false),
+        let library = library(vec![
+            Scanned {
+                remote_id: Some("there".to_owned()),
+                ..file("https://server/1", "Air", "Alone in Kyoto")
+            },
+            file("/2.mp3", "Air", "Alone in Kyoto"),
         ]);
         let finder = library.finder().unwrap();
         assert_eq!(finder.find("another", "Air", "Alone in Kyoto"), Some(2));
@@ -890,8 +1077,90 @@ mod tests {
 
     #[test]
     fn a_title_without_a_letter_or_a_digit_finds_nothing() {
-        let library = library(&[("Sigur Rós", "( )", None, false)]);
+        let library = library(vec![file("/1.mp3", "Sigur Rós", "( )")]);
         let finder = library.finder().unwrap();
         assert_eq!(finder.find("another", "Sigur Rós", "…"), None);
+    }
+
+    #[test]
+    fn a_track_the_library_has_twice_is_listed_once() {
+        let library = library(vec![
+            Scanned {
+                bitrate_kbps: Some(128),
+                ..file("/a/1.mp3", "Yes", "Don’t Stop")
+            },
+            Scanned {
+                bitrate_kbps: Some(320),
+                duration_ms: 201_500,
+                ..file("/b/1.mp3", "YES", "don't stop")
+            },
+            file("/b/2.mp3", "Yes", "Roundabout"),
+        ]);
+        assert_eq!(listed(&library, Pick::All), ["/b/1.mp3", "/b/2.mp3"]);
+        assert_eq!(listed(&library, Pick::Duplicates), ["/a/1.mp3"]);
+        let stats = library.stats().unwrap();
+        assert_eq!((stats.tracks, stats.duplicates), (2, 1));
+        let copies = library.duplicates().unwrap();
+        assert_eq!((copies.len(), copies[0].shown.as_str()), (1, "/b/1.mp3"));
+    }
+
+    #[test]
+    fn files_that_only_share_their_names_are_both_listed() {
+        let library = library(vec![
+            file("/1.mp3", "Yes", "Intro"),
+            // Too long to be the same track,
+            Scanned {
+                duration_ms: 203_000,
+                ..file("/2.mp3", "Yes", "Intro")
+            },
+            // and on another album.
+            Scanned {
+                album: "Live".to_owned(),
+                ..file("/3.mp3", "Yes", "Intro")
+            },
+            // Two tracks of one album,
+            Scanned {
+                track_no: Some(1),
+                ..file("/4.mp3", "Yes", "Interlude")
+            },
+            Scanned {
+                track_no: Some(9),
+                ..file("/5.mp3", "Yes", "Interlude")
+            },
+            // and two files that name no artist.
+            file("/6.mp3", "", "Track 1"),
+            file("/7.mp3", "", "Track 1"),
+        ]);
+        assert_eq!(library.stats().unwrap().duplicates, 0);
+    }
+
+    #[test]
+    fn a_favorite_mark_outlives_the_file_that_showed_it() {
+        let mut library = library(vec![
+            file("/a.mp3", "Yes", "Roundabout"),
+            Scanned {
+                favorite: Some(true),
+                ..file("/b.mp3", "Yes", "Roundabout")
+            },
+        ]);
+        assert_eq!(listed(&library, Pick::Favorites), ["/b.mp3"]);
+        library.forget(&[2]).unwrap();
+        assert_eq!(listed(&library, Pick::Favorites), ["/a.mp3"]);
+    }
+
+    #[test]
+    fn unmarking_a_track_unmarks_its_copies() {
+        let mut library = library(vec![
+            file("/a.mp3", "Yes", "Roundabout"),
+            Scanned {
+                favorite: Some(true),
+                ..file("/b.mp3", "Yes", "Roundabout")
+            },
+        ]);
+        library.set_favorite(2, false).unwrap();
+        // No copy is left with the mark to bring it back at the next scan.
+        library.mark_duplicates().unwrap();
+        assert!(listed(&library, Pick::Favorites).is_empty());
+        assert_eq!(listed(&library, Pick::All), ["/a.mp3"]);
     }
 }

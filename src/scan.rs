@@ -1,5 +1,6 @@
 //! Scanning folders into the library: new and changed files are read for
-//! their tags, files that vanished are forgotten.
+//! their tags, files that vanished are forgotten, and the files the library
+//! then has more than once are marked.
 
 use std::{
     borrow::Cow,
@@ -76,7 +77,8 @@ struct Found {
     size: i64,
 }
 
-/// Scans `roots` into `library`, calling `progress` after every batch.
+/// Scans `roots` into `library`, calling `progress` after every batch, and
+/// marks the copies among the library's files.
 pub fn scan(
     library: &mut Library,
     roots: &[PathBuf],
@@ -143,6 +145,7 @@ pub fn scan(
             total: summary.tracks,
         });
     }
+    library.mark_duplicates()?;
     Ok(summary)
 }
 

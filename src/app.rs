@@ -26,7 +26,7 @@ use crate::{
     control::{self, Loaded, Playback, Request, Status},
     counted, grouped,
     jellyfin::Jellyfin,
-    library::{Album, Artist, Filter, Library, PAGE, Scope, Stats, Track},
+    library::{Album, Artist, Filter, Library, PAGE, Pick, Scope, Stats, Track},
     listenbrainz::Playlist,
     musicbrainz::{Candidate, MusicBrainz, Release},
     paths,
@@ -105,8 +105,8 @@ enum Msg {
     Show,
     /// The selected track's favorite toggle.
     Favorite,
-    /// The All / Favorites filter.
-    Favorites(bool),
+    /// The All / Favorites / Duplicates filter.
+    Pick(Pick),
     /// The scope chip: back to the whole library.
     Unscope,
     /// A click in the search field.
@@ -245,8 +245,8 @@ struct App {
     query: String,
     /// Whether keys go to the search field.
     searching: bool,
-    /// The Tracks tab shows favorites only.
-    favorites: bool,
+    /// Which of the tracks the Tracks tab lists.
+    pick: Pick,
     /// The album or artist the Tracks tab is narrowed to.
     scope: Option<Scope>,
     tracks: Listing<Track>,
@@ -292,7 +292,7 @@ impl App {
             tab: Tab::Tracks,
             query: String::new(),
             searching: false,
-            favorites: false,
+            pick: Pick::All,
             scope: None,
             tracks: Listing::default(),
             albums: Listing::default(),
@@ -314,7 +314,7 @@ impl App {
     fn filter(&self) -> Filter<'_> {
         Filter {
             query: &self.query,
-            favorites: self.favorites,
+            pick: self.pick,
             scope: self.scope.as_ref(),
         }
     }
@@ -454,10 +454,29 @@ impl App {
             return self.play();
         };
         self.scope = Some(scope);
-        self.favorites = false;
+        self.pick = Pick::All;
         self.query.clear();
         self.tracks.rewind();
         self.show(Tab::Tracks)
+    }
+
+    /// Narrows the Tracks tab to `pick`, or widens it again when it is
+    /// narrowed to that already.
+    fn toggle(&mut self, pick: Pick) -> Result<()> {
+        self.pick = if self.pick == pick { Pick::All } else { pick };
+        self.tracks.rewind();
+        self.show(Tab::Tracks)
+    }
+
+    /// Whether the Tracks tab offers its Duplicates filter: most libraries
+    /// have no file twice, and then there is nothing to offer.
+    fn offers_duplicates(&self) -> bool {
+        self.stats.duplicates > 0 || self.pick == Pick::Duplicates
+    }
+
+    /// Whether the Tracks tab is shown with the copies in it.
+    fn lists_copies(&self) -> bool {
+        self.tab == Tab::Tracks && self.pick == Pick::Duplicates
     }
 
     /// Plays the selected row: the listed tracks from the selected one, or
@@ -625,8 +644,8 @@ impl App {
             Msg::Play => self.play(),
             Msg::Show => self.open(),
             Msg::Favorite => self.favorite(),
-            Msg::Favorites(only) => {
-                self.favorites = only;
+            Msg::Pick(pick) => {
+                self.pick = pick;
                 self.tracks.rewind();
                 self.reload()
             }
@@ -720,11 +739,8 @@ impl App {
                 Some("n") => self.tell(&Request::Next)?,
                 Some("b") => self.tell(&Request::Prev)?,
                 Some("f") => self.favorite()?,
-                Some("F") => {
-                    self.favorites = !self.favorites;
-                    self.tracks.rewind();
-                    self.show(Tab::Tracks)?;
-                }
+                Some("F") => self.toggle(Pick::Favorites)?,
+                Some("D") => self.toggle(Pick::Duplicates)?,
                 Some("m") => self.look_up()?,
                 Some("r") => self.rescan()?,
                 Some("-") => self.tell(&Request::Volume { by: -5 })?,
@@ -1006,21 +1022,30 @@ impl App {
                         .on_click(Msg::Unscope),
                 );
             }
-            bar = bar.child(
-                ui::tabs()
-                    .key("filter")
-                    .variant("segmented")
-                    .active(if self.favorites { "favorites" } else { "all" })
-                    .tab("all", "All")
-                    .tab(
-                        "favorites",
-                        spans![
-                            "Favorites ",
-                            ui::span(grouped(self.stats.favorites)).style("muted")
-                        ],
-                    )
-                    .on_select(|id| Msg::Favorites(id == "favorites")),
-            );
+            // A filter's name, then how many tracks it lists.
+            let label = |name: &str, n: u64| {
+                spans![format!("{name} "), ui::span(grouped(n)).style("muted")]
+            };
+            let mut filter = ui::tabs()
+                .key("filter")
+                .variant("segmented")
+                .active(match self.pick {
+                    Pick::All => "all",
+                    Pick::Favorites => "favorites",
+                    Pick::Duplicates => "duplicates",
+                })
+                .tab("all", "All")
+                .tab("favorites", label("Favorites", self.stats.favorites));
+            if self.offers_duplicates() {
+                filter = filter.tab("duplicates", label("Duplicates", self.stats.duplicates));
+            }
+            bar = bar.child(filter.on_select(|id| {
+                Msg::Pick(match id {
+                    "favorites" => Pick::Favorites,
+                    "duplicates" => Pick::Duplicates,
+                    _ => Pick::All,
+                })
+            }));
         }
         if total > PAGE {
             bar = bar.child(
@@ -1030,7 +1055,11 @@ impl App {
                     .page(page + 1)
                     .total(total)
                     .size(PAGE)
-                    .label(self.tab.noun())
+                    .label(if self.lists_copies() {
+                        "copies"
+                    } else {
+                        self.tab.noun()
+                    })
                     .on_change(|change| Msg::Turn(change.value.as_u64().unwrap_or(1))),
             );
         }
@@ -1066,12 +1095,19 @@ impl App {
         if let Some(detail) = detail {
             panes.push(detail);
         }
+        // A copy's details are a line longer: they name the file shown in
+        // its place.
+        let detail = if self.lists_copies() {
+            "7lines"
+        } else {
+            "6lines"
+        };
         ui::split()
             .key(self.tab.id())
             .dir("col")
             .grow(1.0)
             .sizes(vec![0.9, 0.1])
-            .prop("min", ["8lines", "6lines"])
+            .prop("min", ["8lines", detail])
             .children(panes)
             .into()
     }
@@ -1097,18 +1133,25 @@ impl App {
         }
     }
 
-    /// The tracks table.
+    /// The tracks table. A copy is told from the others by its folder, so
+    /// the copies are listed with that in the album's place.
     fn tracks_table(&self) -> ui::Table<Msg> {
-        let what = if self.favorites {
-            "favorite tracks"
+        let copies = self.lists_copies();
+        let what = match self.pick {
+            Pick::All => "tracks",
+            Pick::Favorites => "favorite tracks",
+            Pick::Duplicates => "copies",
+        };
+        let place = if copies {
+            Column::new("place", "Folder").grow(2.0)
         } else {
-            "tracks"
+            Column::new("place", "Album").grow(1.0)
         };
         let mut table = self
             .table(self.tracks.selected, self.nothing(what))
             .col(Column::new("title", "Title").grow(2.0).priority(6.0))
             .col(Column::new("artist", "Artist").grow(1.0).priority(4.0))
-            .col(Column::new("album", "Album").grow(1.0).priority(3.0))
+            .col(place.priority(3.0))
             .col(Column::new("favorite", "\u{2605}").priority(2.0))
             .col(
                 Column::new("time", "Time")
@@ -1124,11 +1167,19 @@ impl App {
             if track.favorite {
                 favorite = favorite.dot(Tone::Accent).title("Favorite");
             }
+            let place = if copies {
+                Path::new(&track.path)
+                    .parent()
+                    .map(tilde)
+                    .unwrap_or_default()
+            } else {
+                or(&track.album, "Unknown album").to_owned()
+            };
             table = table.row(
                 TableRow::new(at.to_string())
                     .cell("title", title)
                     .cell("artist", or(&track.artist, "Unknown artist"))
-                    .cell("album", or(&track.album, "Unknown album"))
+                    .cell("place", place)
                     .cell("favorite", favorite)
                     .cell("time", clock(track.duration_ms)),
             );
@@ -1294,7 +1345,7 @@ impl App {
             .shrink(0.0)
             .align(Align::Center)
             .child(image);
-        let info = details(
+        let mut info = details(
             &track.title,
             or(&track.artist, "Unknown artist"),
             actions,
@@ -1308,6 +1359,14 @@ impl App {
                 .key("file")
                 .truncate(Truncate::Start),
         );
+        // A copy names the file the other listings show in its place.
+        if let Some(shown) = &track.copy_of {
+            let shown = spans![
+                ui::span("Copy of ").style("muted"),
+                ui::span(tilde(Path::new(shown))).style("path")
+            ];
+            info = info.child(ui::text(shown).key("copy").truncate(Truncate::Middle));
+        }
         ui::row().align("center").gap("md").child(cover).child(info)
     }
 
@@ -1419,7 +1478,12 @@ impl App {
                 ]);
             }
             match self.tab {
-                Tab::Tracks => hints.extend([("f", "favorite"), ("shift f", "favorites")]),
+                Tab::Tracks => {
+                    hints.extend([("f", "favorite"), ("shift f", "favorites")]);
+                    if self.offers_duplicates() {
+                        hints.push(("shift d", "duplicates"));
+                    }
+                }
                 Tab::Albums => hints.push(("m", "tags")),
                 Tab::Artists | Tab::ForYou => {}
             }

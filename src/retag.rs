@@ -345,6 +345,7 @@ mod tests {
             remote_id: None,
             album_artist: String::new(),
             recording_id: None,
+            copy_of: None,
         }
     }
 
