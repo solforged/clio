@@ -54,7 +54,8 @@ PRAGMA user_version = 2;
 
 /// The columns of a [`Track`], in the order [`track`] reads them.
 const TRACK_COLUMNS: &str = "id, path, title, artist, album, genre, year, track_no, disc_no, \
-                             duration_ms, format, bitrate_kbps, sample_rate, favorite, remote_id";
+                             duration_ms, format, bitrate_kbps, sample_rate, favorite, remote_id, \
+                             album_artist";
 
 /// Library order: by album artist, album, disc and track.
 const TRACK_ORDER: &str = " ORDER BY album_artist COLLATE NOCASE, album COLLATE NOCASE, disc_no, \
@@ -82,6 +83,9 @@ pub struct Track {
     pub favorite: bool,
     /// The track's id on the server it comes from; `None` for a file.
     pub remote_id: Option<String>,
+    /// The artist the album is filed under; the track's artist when the
+    /// file names none.
+    pub album_artist: String,
 }
 
 /// What a scan read about one track: from a file's tags, or from a server's
@@ -256,6 +260,17 @@ impl Library {
             .prepare_cached(&format!("SELECT {TRACK_COLUMNS} FROM tracks WHERE id = ?1"))?
             .query_row([id], track)
             .optional()?)
+    }
+
+    /// The files of the album `album` by `album_artist`, in library order:
+    /// its tracks without those of a server.
+    pub fn album_files(&self, album: &str, album_artist: &str) -> Result<Vec<Track>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {TRACK_COLUMNS} FROM tracks
+			 WHERE album = ?1 AND album_artist = ?2 AND remote_id IS NULL{TRACK_ORDER}"
+        ))?;
+        let rows = stmt.query_map([album, album_artist], track)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Page `page` (from 0) of the albums whose name or artist holds `query`.
@@ -485,6 +500,7 @@ fn track(row: &Row) -> rusqlite::Result<Track> {
         sample_rate: row.get(12)?,
         favorite: row.get(13)?,
         remote_id: row.get(14)?,
+        album_artist: row.get(15)?,
     })
 }
 

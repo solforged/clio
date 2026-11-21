@@ -6,8 +6,10 @@ mod control;
 mod daemon;
 mod jellyfin;
 mod library;
+mod musicbrainz;
 mod paths;
 mod player;
+mod retag;
 mod scan;
 
 use std::{
@@ -17,9 +19,12 @@ use std::{
     process::ExitCode,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
-use crate::{control::Request, jellyfin::Jellyfin, library::Library, scan::Progress};
+use crate::{
+    control::Request, jellyfin::Jellyfin, library::Library, musicbrainz::MusicBrainz,
+    scan::Progress,
+};
 
 const USAGE: &str = "\
 usage:
@@ -29,6 +34,10 @@ usage:
                                      connected server)
   clio jellyfin URL USER COMMAND...  connect a Jellyfin server as USER; COMMAND prints
                                      the server's API key, and runs when clio needs it
+  clio tag ALBUM [RELEASE]           look ALBUM up at MusicBrainz and print what the
+                                     release RELEASE (default: the best match) would
+                                     change in the tags of ALBUM's files
+  clio tag --write ALBUM RELEASE     write those tags into the files
   clio ctl toggle|next|prev|stop|status
                                      control the player; prints its status as JSON
   clio watch                         print the status as JSON at every playback change
@@ -58,6 +67,9 @@ fn run() -> Result<()> {
             println!("Connected to {url} as {user}; `clio scan` lists its tracks");
             Ok(())
         }
+        ["tag", "--write", album, release] => tag(album, Some(release), true),
+        ["tag", album] => tag(album, None, false),
+        ["tag", album, release] => tag(album, Some(release), false),
         ["ctl", name] => {
             let request =
                 Request::named(name).with_context(|| format!("unknown command {name:?}"))?;
@@ -107,6 +119,92 @@ fn scan(dirs: &[&str]) -> Result<()> {
     println!("Scanned {}", summary.line());
     for (path, why) in &summary.failed {
         println!("  {}: {why}", path.display());
+    }
+    Ok(())
+}
+
+/// `clio tag`: prints what a MusicBrainz release would change in the tags of
+/// an album's files, and with `write` writes it. Without `release` the
+/// releases found for the album are listed and the first is taken.
+fn tag(album: &str, release: Option<&str>, write: bool) -> Result<()> {
+    let mut library = Library::open(&paths::database()?)?;
+    // An album named exactly so, else the only one named like it.
+    let albums = library.albums(album, 0)?;
+    let exact: Vec<_> = albums
+        .iter()
+        .filter(|known| known.album.eq_ignore_ascii_case(album))
+        .collect();
+    let chosen = match (exact.as_slice(), albums.as_slice()) {
+        ([one], _) => *one,
+        (_, [one]) => one,
+        (_, []) => bail!("no album is named like {album:?}"),
+        _ => {
+            for known in &albums {
+                eprintln!("  {} — {}", known.album, known.album_artist);
+            }
+            bail!("several albums are named like {album:?}");
+        }
+    };
+    let files = library.album_files(&chosen.album, &chosen.album_artist)?;
+    ensure!(
+        !files.is_empty(),
+        "{} has no files here: its tags are its server's",
+        chosen.album
+    );
+    println!(
+        "{} — {}: {} files",
+        chosen.album,
+        chosen.album_artist,
+        files.len()
+    );
+
+    let musicbrainz = MusicBrainz::new();
+    let id = match release {
+        Some(id) => id.to_owned(),
+        None => {
+            let candidates =
+                musicbrainz.search(&chosen.album, &chosen.album_artist, files.len())?;
+            println!("Releases at MusicBrainz:");
+            for c in &candidates {
+                println!(
+                    "  {}  {} — {}  [{} {} {}, {} tracks]",
+                    c.id, c.title, c.artist, c.date, c.country, c.status, c.tracks
+                );
+            }
+            let first = candidates.first().context("MusicBrainz finds none")?;
+            first.id.clone()
+        }
+    };
+    let release = musicbrainz.release(&id)?;
+    let matches = retag::compare(files, &release);
+    let matched = matches.iter().filter(|found| found.tags.is_some()).count();
+    println!(
+        "{} — {} ({}): {matched} of {} files are tracks of it",
+        release.title,
+        release.artist,
+        release.id,
+        matches.len()
+    );
+    for found in &matches {
+        let name = found.track.path.rsplit('/').next().unwrap_or_default();
+        if found.tags.is_none() {
+            println!("  {name}: no track like it");
+            continue;
+        }
+        println!("  {name}  ({:.0}% alike)", found.fit * 100.0);
+        for change in found.changes() {
+            println!("    {}: {:?} → {:?}", change.tag, change.from, change.to);
+        }
+    }
+    if write {
+        let written = retag::write(&matches);
+        for (path, why) in &written.failed {
+            println!("  {}: {why}", path.display());
+        }
+        // The library takes the new tags from the files.
+        let roots = library.roots()?;
+        scan::scan(&mut library, &roots, |_| {})?;
+        println!("Wrote the tags of {} files", written.files);
     }
     Ok(())
 }

@@ -26,9 +26,15 @@ use crate::{
     control::{self, Loaded, Playback, Request, Status},
     jellyfin::Jellyfin,
     library::{Album, Artist, Filter, Library, PAGE, Scope, Stats, Track},
+    musicbrainz::{Candidate, MusicBrainz, Release},
     paths,
+    retag::Written,
     scan::{self, Progress, Summary},
 };
+
+mod review;
+
+use review::Review;
 
 /// The search field's node id: region `main`, row `bar`, key `search`.
 const SEARCH: &str = "main.bar.search";
@@ -48,6 +54,13 @@ enum Wake {
     /// The server marked a track as a favorite, or not, or refused: the
     /// track's id here, and the mark.
     Marked(i64, bool, Result<()>),
+    /// MusicBrainz answered a review's question, of this number: the
+    /// releases the album may be,
+    Candidates(u64, Result<Vec<Candidate>>),
+    /// or one of them with its tracks.
+    Release(u64, Result<Release>),
+    /// A review's tags were written, and the folders scanned again.
+    Tagged(Written, Result<Summary>),
 }
 
 /// Hands [`Wake`]s to the browser's loop from any thread.
@@ -99,6 +112,16 @@ enum Msg {
     Prev,
     /// The transport's slider, in milliseconds.
     Seek(f64),
+    /// The selected album's "Look up".
+    LookUp,
+    /// A release was picked in the review.
+    Release(String),
+    /// A file was picked in the review.
+    File(String),
+    /// The review's "Write tags".
+    WriteTags,
+    /// The review's "Back".
+    Back,
 }
 
 /// A listing of the library, one per tab.
@@ -218,6 +241,11 @@ struct App {
     /// How far the running scan is.
     scan: Option<Progress>,
     note: Note,
+    musicbrainz: Arc<MusicBrainz>,
+    /// The album whose tags are reviewed, in place of the listings.
+    review: Option<Review>,
+    /// How many questions the reviews have asked MusicBrainz.
+    asked: u64,
 }
 
 /// Whether a key changed anything.
@@ -248,6 +276,9 @@ impl App {
             heard: Instant::now(),
             scan: None,
             note: Note::default(),
+            musicbrainz: Arc::new(MusicBrainz::new()),
+            review: None,
+            asked: 0,
         };
         app.reload()?;
         Ok(app)
@@ -499,11 +530,7 @@ impl App {
         if self.scan.is_some() {
             return Ok(());
         }
-        let roots = if self.roots.is_empty() {
-            vec![paths::default_root()?]
-        } else {
-            self.roots.clone()
-        };
+        let roots = self.folders()?;
         // A server connected since the browser opened is found here.
         if self.server.is_none() {
             self.server = Jellyfin::open(&self.library)?.map(Arc::new);
@@ -523,6 +550,16 @@ impl App {
             mailbox.post(Wake::Scanned(summary));
         });
         Ok(())
+    }
+
+    /// The folders a scan reads: the known ones, or the music folder when
+    /// there are none.
+    fn folders(&self) -> Result<Vec<PathBuf>> {
+        Ok(if self.roots.is_empty() {
+            vec![paths::default_root()?]
+        } else {
+            self.roots.clone()
+        })
     }
 
     /// Applies a message from the view.
@@ -569,6 +606,24 @@ impl App {
             Msg::Seek(ms) => self.tell(&Request::Seek {
                 ms: ms.max(0.0) as u64,
             }),
+            Msg::LookUp => self.look_up(),
+            Msg::Release(id) => {
+                if let Ok(at) = id.parse() {
+                    self.choose(at);
+                }
+                Ok(())
+            }
+            Msg::File(id) => {
+                if let Ok(at) = id.parse() {
+                    self.select_file(at);
+                }
+                Ok(())
+            }
+            Msg::WriteTags => self.write_tags(),
+            Msg::Back => {
+                self.review = None;
+                Ok(())
+            }
         }
     }
 
@@ -576,6 +631,9 @@ impl App {
     fn key(&mut self, key: &Key) -> Result<Handled> {
         if key.is("ctrl+c") {
             return Ok(Handled::Quit);
+        }
+        if self.review.is_some() {
+            return self.review_key(key);
         }
         // An empty library shows no listing to move in or search.
         if self.stats.tracks == 0 {
@@ -618,6 +676,7 @@ impl App {
                     self.tracks.rewind();
                     self.show(Tab::Tracks)?;
                 }
+                Some("m") => self.look_up()?,
                 Some("r") => self.rescan()?,
                 Some("-") => self.tell(&Request::Volume { by: -5 })?,
                 Some("=" | "+") => self.tell(&Request::Volume { by: 5 })?,
@@ -679,6 +738,9 @@ impl App {
                 marked?;
                 self.mark(id, favorite)?;
             }
+            Wake::Candidates(question, found) => self.candidates(question, found)?,
+            Wake::Release(question, release) => self.release(question, release)?,
+            Wake::Tagged(written, scanned) => self.tagged(&written, scanned)?,
         }
         Ok(())
     }
@@ -702,7 +764,11 @@ impl App {
 
     /// The whole screen.
     fn view(&self) -> View<Msg> {
-        let main = if self.stats.tracks == 0 {
+        let main = if let Some(review) = &self.review {
+            let mut main: Vec<Node<Msg>> = nodes![self.head()];
+            main.extend(review.view());
+            main
+        } else if self.stats.tracks == 0 {
             nodes![self.head(), self.blank()]
         } else {
             nodes![self.head(), self.nav(), self.bar(), self.body()]
@@ -1179,7 +1245,21 @@ impl App {
     fn legend(&self) -> ui::Row<Msg> {
         let key = |k: &str| ui::span(k).style("key");
         let muted = |t: &str| ui::span(t).style("muted");
-        let keys = if self.stats.tracks == 0 {
+        let keys = if self.review.is_some() {
+            spans![
+                key("tab"),
+                muted(" release  "),
+                key("j"),
+                key("k"),
+                muted(" move  "),
+                key("w"),
+                muted(" write tags  "),
+                key("esc"),
+                muted(" back  "),
+                key("q"),
+                muted(" quit"),
+            ]
+        } else if self.stats.tracks == 0 {
             spans![key("r"), muted(" scan  "), key("q"), muted(" quit")]
         } else if self.searching {
             spans![
@@ -1223,6 +1303,8 @@ impl App {
                 key("shift"),
                 key("f"),
                 muted(" favorites  "),
+                key("m"),
+                muted(" tags  "),
                 key("q"),
                 muted(" quit"),
             ]
@@ -1292,10 +1374,22 @@ fn album_detail(album: &Album) -> ui::Col<Msg> {
     facts = facts
         .item("Tracks", mono(album.tracks.to_string()))
         .item("Length", mono(clock(album.duration_ms)));
+    let mut actions = collection("Play album");
+    actions.insert(
+        0,
+        ui::button("Look up")
+            .key("lookup")
+            .size("sm")
+            .icon("search")
+            .keys(["m"])
+            .title("Compare its tags with MusicBrainz")
+            .on_click(Msg::LookUp)
+            .into(),
+    );
     details(
         &album.album,
         or(&album.album_artist, "Unknown artist"),
-        collection("Play album"),
+        actions,
         facts,
     )
 }
