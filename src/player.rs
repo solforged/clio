@@ -4,7 +4,18 @@
 use std::{fs::File, path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, source::EmptyCallback};
+use rodio::{
+    Decoder, DeviceSinkBuilder, MixerDeviceSink,
+    cpal::{
+        self, BufferSize, SupportedBufferSize,
+        traits::{DeviceTrait, HostTrait},
+    },
+    source::EmptyCallback,
+};
+
+/// How many frames to ask the output device to buffer: about 45 ms of music.
+/// More rides out a slow decode; less makes pause and volume act sooner.
+const BUFFER_FRAMES: u32 = 2048;
 
 /// Plays one file at a time.
 pub struct Engine {
@@ -41,13 +52,9 @@ impl Engine {
             Decoder::try_from(file).with_context(|| format!("cannot decode {}", path.display()))?;
         let device = match &self.device {
             Some(device) => device,
-            None => {
-                let mut device = DeviceSinkBuilder::open_default_sink()
-                    .context("cannot open the audio output")?;
-                // Its drop message would end every log.
-                device.log_on_drop(false);
-                self.device.insert(device)
-            }
+            None => self
+                .device
+                .insert(open_output().context("cannot open the audio output")?),
         };
         let player = rodio::Player::connect_new(device.mixer());
         player.set_volume(self.volume);
@@ -115,4 +122,23 @@ impl Engine {
             player.set_volume(self.volume);
         }
     }
+}
+
+/// Opens the default output device.
+fn open_output() -> Result<MixerDeviceSink> {
+    let device = cpal::default_host()
+        .default_output_device()
+        .context("there is no output device")?;
+    // A device refuses a buffer outside its own range, and Bluetooth
+    // headphones take far less than built-in speakers do.
+    let frames = match device.default_output_config()?.buffer_size() {
+        SupportedBufferSize::Range { min, max } => BUFFER_FRAMES.clamp(*min, *max),
+        SupportedBufferSize::Unknown => BUFFER_FRAMES,
+    };
+    let mut output = DeviceSinkBuilder::from_device(device)?
+        .with_buffer_size(BufferSize::Fixed(frames))
+        .open_stream()?;
+    // Its drop message would end every log.
+    output.log_on_drop(false);
+    Ok(output)
 }
