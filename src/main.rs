@@ -39,6 +39,8 @@ const LISTENS: usize = 50;
 const USAGE: &str = "\
 usage:
   clio                               browse the library and play it (in a Tern pane)
+                                     selected local tracks show embedded JPEG/PNG
+                                     artwork, or cover, folder or front images beside the file
   clio scan [DIR]...                 scan DIRs into the library (default: the folders
                                      scanned before, else the music folder, and the
                                      connected server)

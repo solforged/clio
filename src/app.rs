@@ -32,6 +32,7 @@ use crate::{
     scan::{self, Progress, Summary},
 };
 
+mod artwork;
 mod review;
 
 use review::Review;
@@ -776,7 +777,7 @@ impl App {
     }
 
     /// The whole screen.
-    fn view(&self) -> View<Msg> {
+    fn view(&self, cover: Option<&str>) -> View<Msg> {
         let mut main: Vec<Node<Msg>> = nodes![self.head()];
         if let Some(trouble) = &self.scrobbling {
             let trouble = ui::span(format!("Scrobbling: {trouble}")).style("warning");
@@ -787,7 +788,7 @@ impl App {
         } else if self.stats.tracks == 0 {
             main.push(self.blank());
         } else {
-            main.extend(nodes![self.nav(), self.bar(), self.body()]);
+            main.extend(nodes![self.nav(), self.bar(), self.body(cover)]);
         }
         let mut dock: Vec<Node<Msg>> = Vec::new();
         if let Some(now) = self.playback.loaded() {
@@ -978,21 +979,30 @@ impl App {
     /// The shown listing over the selected row's details. A stacked split is
     /// the one node that takes the height `main` has left, so the listing
     /// scrolls in its pane and the details stay in view.
-    fn body(&self) -> Node<Msg> {
-        let (table, detail) = match self.tab {
+    fn body(&self, cover: Option<&str>) -> Node<Msg> {
+        let (table, detail): (_, Option<Node<Msg>>) = match self.tab {
             Tab::Tracks => (
                 self.tracks_table(),
-                self.tracks.current().map(|t| self.track_detail(t)),
+                self.tracks
+                    .current()
+                    .map(|t| self.track_detail(t, cover).key("detail").into()),
             ),
-            Tab::Albums => (self.albums_table(), self.albums.current().map(album_detail)),
+            Tab::Albums => (
+                self.albums_table(),
+                self.albums
+                    .current()
+                    .map(|a| album_detail(a).key("detail").into()),
+            ),
             Tab::Artists => (
                 self.artists_table(),
-                self.artists.current().map(artist_detail),
+                self.artists
+                    .current()
+                    .map(|a| artist_detail(a).key("detail").into()),
             ),
         };
         let mut panes: Vec<Node<Msg>> = nodes![table];
         if let Some(detail) = detail {
-            panes.push(detail.key("detail").into());
+            panes.push(detail);
         }
         ui::split()
             .key(self.tab.id())
@@ -1149,8 +1159,8 @@ impl App {
         table
     }
 
-    /// The selected track's details: its tags and file, Favorite and Play.
-    fn track_detail(&self, track: &Track) -> ui::Col<Msg> {
+    /// The selected track's cover, tags and file, Favorite and Play.
+    fn track_detail(&self, track: &Track, cover: Option<&str>) -> ui::Row<Msg> {
         let mut facts = ui::kv().item("Album", or(&track.album, "Unknown album"));
         if let Some(number) = track.track_no {
             let place = match track.disc_no {
@@ -1191,13 +1201,35 @@ impl App {
                 .keys(["enter"])
                 .on_click(Msg::Play),
         ];
-        details(
+        let image: Node<Msg> = cover.map_or_else(
+            || ui::icon("wave").tone(Tone::Muted).into(),
+            |blob| {
+                ui::image()
+                    .blob(blob)
+                    .alt("Cover art")
+                    .w(64.0)
+                    .h(64.0)
+                    .into()
+            },
+        );
+        let cover = ui::row()
+            .key("cover")
+            .min(Bound::w(Extent::Ch(10.0)))
+            .shrink(0.0)
+            .align("center")
+            .justify("center")
+            .child(image);
+        let info = details(
             &track.title,
             or(&track.artist, "Unknown artist"),
             actions,
             facts,
         )
-        .child(ui::text(ui::span(tilde(Path::new(&track.path))).style("path")).key("file"))
+        .key("info")
+        .grow(1.0)
+        .basis(0.0)
+        .child(ui::text(ui::span(tilde(Path::new(&track.path))).style("path")).key("file"));
+        ui::row().align("center").gap("md").child(cover).child(info)
     }
 
     /// The transport: previous, pause and next, what plays, where it is and
@@ -1497,6 +1529,7 @@ pub fn run() -> Result<()> {
         .context("this terminal's input cannot be interrupted")?;
     let (tx, rx) = mpsc::channel();
     let mailbox = Mailbox { tx, waker };
+    let mut artwork = artwork::Preview::new(mailbox.waker.clone());
     thread::spawn({
         let mailbox = mailbox.clone();
         move || {
@@ -1515,7 +1548,11 @@ pub fn run() -> Result<()> {
     let mut changed = true;
     loop {
         if changed {
-            session.render(surface, app.view())?;
+            let track = (app.tab == Tab::Tracks && app.review.is_none())
+                .then(|| app.tracks.current())
+                .flatten();
+            let cover = artwork.refresh(track, &mut session)?;
+            session.render(surface, app.view(cover))?;
             if app.searching != searching {
                 searching = app.searching;
                 session.focus(surface, searching.then_some(SEARCH))?;
@@ -1541,6 +1578,9 @@ pub fn run() -> Result<()> {
             Some(Input::Event(_) | Input::Clipboard(_)) => false,
         };
         for wake in rx.try_iter() {
+            if matches!(&wake, Wake::Scanned(Ok(_)) | Wake::Tagged(_, Ok(_))) {
+                artwork.invalidate();
+            }
             let result = app.wake(wake);
             app.report(result);
             changed = true;

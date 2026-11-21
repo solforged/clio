@@ -10,8 +10,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use lofty::{
+    config::ParseOptions,
     file::FileType,
     prelude::{Accessor, AudioFile, ItemKey, TaggedFileExt},
+    probe::Probe,
 };
 use walkdir::WalkDir;
 
@@ -185,7 +187,9 @@ fn walk(root: &Path, summary: &mut Summary) -> Vec<Found> {
 
 /// Reads the tags and properties of the file at `path`.
 fn read(file: &Path, path: &str, mtime: i64, size: i64) -> Result<Scanned> {
-    let tagged = lofty::read_from_path(file)?;
+    let tagged = Probe::open(file)?
+        .options(ParseOptions::new().read_cover_art(false))
+        .read()?;
     let properties = tagged.properties();
     let tag = tagged.primary_tag().or_else(|| tagged.first_tag());
     let text = |value: Option<Cow<str>>| value.map(|v| v.trim().to_owned()).unwrap_or_default();
