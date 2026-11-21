@@ -12,6 +12,7 @@ use tern_sdk::{
 
 use super::{App, Handled, Msg, Note, Tab, Wake, details, or};
 use crate::{
+    counted,
     library::{Library, Track},
     musicbrainz::{Candidate, Release},
     retag::{self, Change, Match, Written},
@@ -186,7 +187,10 @@ impl App {
     pub(super) fn tagged(&mut self, written: &Written, scanned: Result<Summary>) -> Result<()> {
         self.scan = None;
         self.review = None;
-        let mut text = format!("Wrote the tags of {} files", written.files);
+        let mut text = format!(
+            "Wrote the tags of {}",
+            counted(written.files as u64, "file")
+        );
         if let Some((_, why)) = written.failed.first() {
             text.push_str(&format!(", not of {}: {why}", written.failed.len()));
         }
@@ -275,9 +279,9 @@ impl Review {
             ui::span(self.album.as_str()).style("strong"),
             "   ",
             ui::span(format!(
-                "{} · {} files",
+                "{} · {}",
                 or(&self.album_artist, "Unknown artist"),
-                self.files.len()
+                counted(self.files.len() as u64, "file")
             ))
             .style("muted")
         ])
@@ -428,11 +432,16 @@ impl Compared {
         } else {
             format!("changes {}", counts.join(", "))
         };
+        let are = if self.matched == 1 {
+            "is a track"
+        } else {
+            "are tracks"
+        };
         format!(
-            "{} of {} files are tracks of {}. Writing {changes}, and notes the MusicBrainz ids \
-             of the release and the recording in each of those files.",
+            "{} of {} {are} of {}. Writing {changes}, and notes the MusicBrainz ids of the \
+             release and the recording in every file it writes.",
             self.matched,
-            self.matches.len(),
+            counted(self.matches.len() as u64, "file"),
             self.release.title,
         )
     }

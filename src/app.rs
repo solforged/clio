@@ -17,13 +17,14 @@ use anyhow::{Context, Result};
 use tern_sdk::{
     Font, Input, Key, Options, Session, SurfaceOptions, Waker, nodes, spans,
     ui::{
-        self, Bound, Column, Extent, Node, SliderValue, TableRow, Text, TextAlign, TextCell, Tone,
-        View,
+        self, Align, Bound, Column, Extent, Node, SliderValue, Span, TableRow, Text, TextAlign,
+        TextCell, Tone, Truncate, View,
     },
 };
 
 use crate::{
     control::{self, Loaded, Playback, Request, Status},
+    counted, grouped,
     jellyfin::Jellyfin,
     library::{Album, Artist, Filter, Library, PAGE, Scope, Stats, Track},
     listenbrainz::Playlist,
@@ -822,15 +823,19 @@ impl App {
     fn view(&self, cover: Option<&str>) -> View<Msg> {
         let mut main: Vec<Node<Msg>> = nodes![self.head()];
         if let Some(trouble) = &self.scrobbling {
-            let trouble = ui::span(format!("Scrobbling: {trouble}")).style("warning");
-            main.push(ui::text(trouble).key("scrobbling").into());
+            // One line: a long reason is whole in the tooltip.
+            let trouble = format!("Scrobbling: {trouble}");
+            let line = ui::text(ui::span(trouble.as_str()).style("warning")).key("scrobbling");
+            main.push(line.truncate(Truncate::End).title(trouble).into());
         }
         if let Some(review) = &self.review {
             main.extend(review.view());
         } else if self.stats.tracks == 0 {
             main.push(self.blank());
         } else {
-            main.extend(nodes![self.nav(), self.bar(), self.body(cover)]);
+            main.push(self.nav().into());
+            main.extend(self.bar().map(Into::into));
+            main.push(self.body(cover));
         }
         let mut dock: Vec<Node<Msg>> = Vec::new();
         if let Some(now) = self.playback.loaded() {
@@ -848,9 +853,9 @@ impl App {
             Vec::new()
         } else {
             vec![
-                format!("{} tracks", grouped(s.tracks)),
-                format!("{} albums", grouped(s.albums)),
-                format!("{} artists", grouped(s.artists)),
+                counted(s.tracks, "track"),
+                counted(s.albums, "album"),
+                counted(s.artists, "artist"),
                 hours(s.duration_ms),
             ]
         };
@@ -865,7 +870,10 @@ impl App {
             "   ",
             ui::span(about.join(" · ")).style("muted")
         ])
-        .key("title");
+        .key("title")
+        .truncate(Truncate::End)
+        .grow(1.0)
+        .basis(0.0);
         let mut end = ui::row().key("end").gap("md").align("center");
         for (at, (service, count)) in self.waiting.iter().enumerate() {
             end = end.child(
@@ -952,12 +960,21 @@ impl App {
     }
 
     /// The toolbar: the search field, the scope chip and the favorites
-    /// filter of the Tracks tab, and the pager. The For you tab has its own.
-    fn bar(&self) -> ui::Row<Msg> {
-        let (page, total) = match self.tab {
-            Tab::Tracks => (self.tracks.page, self.tracks.total),
-            Tab::Albums => (self.albums.page, self.albums.total),
-            Tab::Artists => (self.artists.page, self.artists.total),
+    /// filter of the Tracks tab, and the pager. The For you tab has its own,
+    /// or none.
+    fn bar(&self) -> Option<ui::Row<Msg>> {
+        let (page, total, searched) = match self.tab {
+            Tab::Tracks => (
+                self.tracks.page,
+                self.tracks.total,
+                "Search titles, artists and albums",
+            ),
+            Tab::Albums => (
+                self.albums.page,
+                self.albums.total,
+                "Search albums and artists",
+            ),
+            Tab::Artists => (self.artists.page, self.artists.total, "Search artists"),
             Tab::ForYou => return self.for_you_bar(),
         };
         let mut bar = ui::row().key("bar").gap("md").align("center").child(
@@ -965,7 +982,7 @@ impl App {
                 .key("search")
                 .text(self.query.clone())
                 .cursor(self.query.encode_utf16().count())
-                .placeholder("Search titles, artists and albums")
+                .placeholder(searched)
                 .icon("search")
                 .keys(["/"])
                 .clear(true)
@@ -1017,7 +1034,7 @@ impl App {
                     .on_change(|change| Msg::Turn(change.value.as_u64().unwrap_or(1))),
             );
         }
-        bar
+        Some(bar)
     }
 
     /// The shown listing over the selected row's details. A stacked split is
@@ -1247,8 +1264,20 @@ impl App {
                 .keys(["enter"])
                 .on_click(Msg::Play),
         ];
+        // A track without a cover wears a box of a cover's size, so the
+        // details stay where they are from one track to the next. A row
+        // centers the mark down the box, the column in it across.
         let image: Node<Msg> = cover.map_or_else(
-            || ui::icon("wave").tone(Tone::Muted).into(),
+            || {
+                let mark = ui::col()
+                    .grow(1.0)
+                    .align(Align::Center)
+                    .child(ui::icon("wave").tone(Tone::Muted));
+                let space = Bound::wh(Extent::Ch(5.5), Extent::Lines(2.5));
+                ui::card()
+                    .child(ui::row().min(space).align(Align::Center).child(mark))
+                    .into()
+            },
             |blob| {
                 ui::image()
                     .blob(blob)
@@ -1258,12 +1287,12 @@ impl App {
                     .into()
             },
         );
-        let cover = ui::row()
+        // A column centers its child across, which a row has no word for.
+        let cover = ui::col()
             .key("cover")
             .min(Bound::w(Extent::Ch(10.0)))
             .shrink(0.0)
-            .align("center")
-            .justify("center")
+            .align(Align::Center)
             .child(image);
         let info = details(
             &track.title,
@@ -1274,7 +1303,11 @@ impl App {
         .key("info")
         .grow(1.0)
         .basis(0.0)
-        .child(ui::text(ui::span(tilde(Path::new(&track.path))).style("path")).key("file"));
+        .child(
+            ui::text(ui::span(tilde(Path::new(&track.path))).style("path"))
+                .key("file")
+                .truncate(Truncate::Start),
+        );
         ui::row().align("center").gap("md").child(cover).child(info)
     }
 
@@ -1322,6 +1355,7 @@ impl App {
             ui::span(or(&now.artist, "Unknown artist")).style("muted"),
         ])
         .key("what")
+        .truncate(Truncate::End)
         .grow(1.0)
         .basis(0.0);
         let seek = ui::slider()
@@ -1343,74 +1377,66 @@ impl App {
             .children(nodes![buttons, what, seek, volume])
     }
 
-    /// The key legend and the last note.
+    /// The key legend and the last note. The legend names the keys that do
+    /// something where the browser is now.
     fn legend(&self) -> ui::Row<Msg> {
-        let key = |k: &str| ui::span(k).style("key");
-        let muted = |t: &str| ui::span(t).style("muted");
-        let keys = if self.review.is_some() {
-            spans![
-                key("tab"),
-                muted(" release  "),
-                key("j"),
-                key("k"),
-                muted(" move  "),
-                key("w"),
-                muted(" write tags  "),
-                key("esc"),
-                muted(" back  "),
-                key("q"),
-                muted(" quit"),
-            ]
+        // Each hint: its keys, a space between them, and what they do.
+        let mut hints: Vec<(&str, &str)> = Vec::new();
+        if self.review.is_some() {
+            hints.extend([
+                ("tab", "release"),
+                ("j k", "move"),
+                ("w", "write tags"),
+                ("esc", "back"),
+                ("q", "quit"),
+            ]);
         } else if self.stats.tracks == 0 {
-            spans![key("r"), muted(" scan  "), key("q"), muted(" quit")]
+            hints.extend([("r", "scan"), ("q", "quit")]);
         } else if self.searching {
-            spans![
-                muted("Type to search  "),
-                key("up"),
-                key("down"),
-                muted(" move  "),
-                key("enter"),
-                muted(" done  "),
-                key("esc"),
-                muted(" back"),
-            ]
+            hints.extend([
+                ("", "Type to search"),
+                ("up down", "move"),
+                ("enter", "done"),
+                ("esc", "back"),
+            ]);
         } else {
-            spans![
-                key("/"),
-                muted(" search  "),
-                key("tab"),
-                muted(" views  "),
-                key("j"),
-                key("k"),
-                muted(" move  "),
-                key("enter"),
-                muted(" open  "),
-                key("p"),
-                muted(" play  "),
-                key("space"),
-                muted(" pause  "),
-                key("s"),
-                muted(" stop  "),
-                key("b"),
-                key("n"),
-                muted(" skip  "),
-                key("left"),
-                key("right"),
-                muted(" seek  "),
-                key("-"),
-                key("="),
-                muted(" volume  "),
-                key("f"),
-                muted(" favorite  "),
-                key("shift"),
-                key("f"),
-                muted(" favorites  "),
-                key("m"),
-                muted(" tags  "),
-                key("q"),
-                muted(" quit"),
-            ]
-        };
+            if self.tab != Tab::ForYou {
+                hints.push(("/", "search"));
+            }
+            hints.extend([
+                ("tab", "views"),
+                ("j k", "move"),
+                ("enter", "open"),
+                ("p", "play"),
+            ]);
+            if self.playback.loaded().is_some() {
+                hints.extend([
+                    ("space", "pause"),
+                    ("s", "stop"),
+                    ("b n", "skip"),
+                    ("left right", "seek"),
+                    ("- =", "volume"),
+                ]);
+            }
+            match self.tab {
+                Tab::Tracks => hints.extend([("f", "favorite"), ("shift f", "favorites")]),
+                Tab::Albums => hints.push(("m", "tags")),
+                Tab::Artists | Tab::ForYou => {}
+            }
+            hints.push(("q", "quit"));
+        }
+        let mut keys: Vec<Span> = Vec::new();
+        for (at, (names, what)) in hints.iter().enumerate() {
+            keys.extend(
+                names
+                    .split_whitespace()
+                    .map(|name| ui::span(name).style("key")),
+            );
+            // A no-break space keeps the keys and what they do on one line.
+            let gap = if names.is_empty() { "" } else { "\u{a0}" };
+            let end = if at + 1 < hints.len() { "  " } else { "" };
+            keys.push(ui::span(format!("{gap}{what}{end}")).style("muted"));
+        }
         let note = ui::span(self.note.text.as_str()).style(if self.note.error {
             "error"
         } else {
@@ -1536,19 +1562,6 @@ fn hours(ms: u64) -> String {
     }
 }
 
-/// `n` with thousands separators.
-fn grouped(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
-    }
-    out
-}
-
 /// `path` with the home directory written `~`.
 fn tilde(path: &Path) -> String {
     match dirs::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
@@ -1640,10 +1653,10 @@ pub fn run() -> Result<()> {
 fn print(library: &Library) -> Result<()> {
     let stats = library.stats()?;
     println!(
-        "{} tracks, {} albums, {} artists, {}",
-        grouped(stats.tracks),
-        grouped(stats.albums),
-        grouped(stats.artists),
+        "{}, {}, {}, {}",
+        counted(stats.tracks, "track"),
+        counted(stats.albums, "album"),
+        counted(stats.artists, "artist"),
         hours(stats.duration_ms)
     );
     for track in library.tracks(&Filter::default(), 0)? {

@@ -16,6 +16,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
+    counted,
     library::{Library, Scanned},
     scan::{Progress, Summary},
     secret,
@@ -245,9 +246,10 @@ impl Jellyfin {
         // A listing that shifted may also lack items the server still has.
         ensure!(
             seen.len() == total,
-            "{} listed {} of its {total} tracks; scan again",
+            "{} listed {} of its {}; scan again",
             self.server.url,
-            seen.len()
+            seen.len(),
+            counted(total as u64, "track")
         );
         let gone: Vec<i64> = known.into_values().collect();
         library.forget(&gone)?;

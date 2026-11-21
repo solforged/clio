@@ -16,6 +16,7 @@ use std::{
 use anyhow::Result;
 
 use crate::{
+    counted,
     lastfm::LastFm,
     library::{Library, Listen, Track},
     listenbrainz::ListenBrainz,
@@ -204,7 +205,8 @@ fn send(library: &mut Library, services: Vec<&mut dyn Service>) -> Result<Vec<St
                 // Asking again would get the same answer: they wait no
                 // longer.
                 Ok(Answer::Refused(why)) => {
-                    troubles.push(format!("{name} refused {} listens: {why}", listens.len()));
+                    let listens = counted(listens.len() as u64, "listen");
+                    troubles.push(format!("{name} refused {listens}: {why}"));
                 }
                 // They wait for the next listen, or the player's next start.
                 Err(e) => {

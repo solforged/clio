@@ -175,15 +175,15 @@ impl App {
     }
 
     /// The For you tab's toolbar: whose playlists these are, or the opened
-    /// playlist and how much of it the library has.
-    pub(super) fn for_you_bar(&self) -> ui::Row<Msg> {
+    /// playlist and how much of it the library has. With no account
+    /// connected there is nothing to say, and no toolbar.
+    pub(super) fn for_you_bar(&self) -> Option<ui::Row<Msg>> {
         let bar = ui::row().key("bar").gap("md").align("center");
         let muted = |text: String| ui::text(ui::span(text).style("muted")).key("about");
         let Some(opened) = &self.foryou.opened else {
-            let account = self.foryou.account.as_ref();
-            let whose =
-                account.map(|account| format!("Made for {} by ListenBrainz", account.user()));
-            return bar.child(muted(whose.unwrap_or_default()));
+            let account = self.foryou.account.as_ref()?;
+            let whose = format!("Made for {} by ListenBrainz", account.user());
+            return Some(bar.child(muted(whose)));
         };
         let bar = bar.child(
             ui::button(opened.playlist.title.as_str())
@@ -195,11 +195,11 @@ impl App {
                 .on_click(Msg::Playlists),
         );
         if opened.waiting.is_some() {
-            return bar;
+            return Some(bar);
         }
         let here = opened.found.iter().flatten().count();
         let all = opened.playlist.recordings.len();
-        bar.child(muted(format!("{here} of {all} in the library")))
+        Some(bar.child(muted(format!("{here} of {all} in the library"))))
     }
 
     /// The For you tab's listing and the selected row's details: the opened
@@ -308,5 +308,5 @@ fn recording_detail(recording: &Recording, here: bool) -> ui::Col<Msg> {
         actions,
         facts,
     )
-    .child(ui::text(ui::span(url.as_str()).style("path").href(url)).key("recording"))
+    .child(ui::text(ui::span(url.as_str()).href(url)).key("recording"))
 }

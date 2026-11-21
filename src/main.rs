@@ -36,6 +36,24 @@ const AGENT: &str = concat!("clio/", env!("CARGO_PKG_VERSION"));
 /// How many listens `clio listens` prints.
 const LISTENS: usize = 50;
 
+/// `n` with thousands separators.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// `n` of what `noun` names, as it is said: `1 track`, `1,234 tracks`.
+fn counted(n: u64, noun: &str) -> String {
+    format!("{} {noun}{}", grouped(n), if n == 1 { "" } else { "s" })
+}
+
 const USAGE: &str = "\
 usage:
   clio                               browse the library and play it (in a Tern pane)
@@ -206,10 +224,10 @@ fn tag(album: &str, release: Option<&str>, write: bool) -> Result<()> {
         chosen.album
     );
     println!(
-        "{} — {}: {} files",
+        "{} — {}: {}",
         chosen.album,
         chosen.album_artist,
-        files.len()
+        counted(files.len() as u64, "file")
     );
 
     let musicbrainz = MusicBrainz::new();
@@ -221,8 +239,14 @@ fn tag(album: &str, release: Option<&str>, write: bool) -> Result<()> {
             println!("Releases at MusicBrainz:");
             for c in &candidates {
                 println!(
-                    "  {}  {} — {}  [{} {} {}, {} tracks]",
-                    c.id, c.title, c.artist, c.date, c.country, c.status, c.tracks
+                    "  {}  {} — {}  [{} {} {}, {}]",
+                    c.id,
+                    c.title,
+                    c.artist,
+                    c.date,
+                    c.country,
+                    c.status,
+                    counted(c.tracks as u64, "track")
                 );
             }
             let first = candidates.first().context("MusicBrainz finds none")?;
@@ -232,12 +256,17 @@ fn tag(album: &str, release: Option<&str>, write: bool) -> Result<()> {
     let release = musicbrainz.release(&id)?;
     let matches = retag::compare(files, &release);
     let matched = matches.iter().filter(|found| found.tags.is_some()).count();
+    let are = if matched == 1 {
+        "is a track"
+    } else {
+        "are tracks"
+    };
     println!(
-        "{} — {} ({}): {matched} of {} files are tracks of it",
+        "{} — {} ({}): {matched} of {} {are} of it",
         release.title,
         release.artist,
         release.id,
-        matches.len()
+        counted(matches.len() as u64, "file")
     );
     for found in &matches {
         let name = found.track.path.rsplit('/').next().unwrap_or_default();
@@ -258,7 +287,10 @@ fn tag(album: &str, release: Option<&str>, write: bool) -> Result<()> {
         // The library takes the new tags from the files.
         let roots = library.roots()?;
         scan::scan(&mut library, &roots, |_| {})?;
-        println!("Wrote the tags of {} files", written.files);
+        println!(
+            "Wrote the tags of {}",
+            counted(written.files as u64, "file")
+        );
     }
     Ok(())
 }

@@ -17,7 +17,10 @@ use lofty::{
 };
 use walkdir::WalkDir;
 
-use crate::library::{Library, Scanned};
+use crate::{
+    counted,
+    library::{Library, Scanned},
+};
 
 /// The files clio both reads tags from and plays, by extension.
 const EXTENSIONS: [&str; 6] = ["flac", "m4a", "mp3", "oga", "ogg", "wav"];
@@ -53,8 +56,11 @@ impl Summary {
     /// The summary in a line.
     pub fn line(&self) -> String {
         let mut line = format!(
-            "{} tracks: {} added, {} updated, {} removed",
-            self.tracks, self.added, self.updated, self.removed
+            "{}: {} added, {} updated, {} removed",
+            counted(self.tracks as u64, "track"),
+            self.added,
+            self.updated,
+            self.removed
         );
         if !self.failed.is_empty() {
             line.push_str(&format!(", {} unreadable", self.failed.len()));
