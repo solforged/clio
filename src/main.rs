@@ -8,6 +8,7 @@ mod jellyfin;
 mod lastfm;
 mod library;
 mod listenbrainz;
+mod massistant;
 mod musicbrainz;
 mod paths;
 mod player;
@@ -15,6 +16,7 @@ mod retag;
 mod scan;
 mod scrobble;
 mod secret;
+mod sendspin;
 
 use std::{
     env, fmt,
@@ -27,7 +29,8 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     control::Request, jellyfin::Jellyfin, lastfm::LastFm, library::Library,
-    listenbrainz::ListenBrainz, musicbrainz::MusicBrainz, scan::Progress,
+    listenbrainz::ListenBrainz, massistant::MusicAssistant, musicbrainz::MusicBrainz,
+    scan::Progress,
 };
 
 /// Who clio says it is to the services it asks.
@@ -95,9 +98,12 @@ usage:
                                      artwork, or cover, folder or front images beside the file
   clio scan [DIR]...                 scan DIRs into the library (default: the folders
                                      scanned before, else the music folder, and the
-                                     connected server)
+                                     connected servers)
   clio jellyfin URL USER COMMAND...  connect a Jellyfin server as USER; COMMAND prints
                                      the server's API key, and runs when clio needs it
+  clio massistant URL COMMAND...     connect a Music Assistant server, for what it has
+                                     from streaming services; COMMAND prints an access
+                                     token of the server's, and runs when clio needs it
   clio tag ALBUM [RELEASE]           look ALBUM up at MusicBrainz and print what the
                                      release RELEASE (default: the best match) would
                                      change in the tags of ALBUM's files
@@ -147,6 +153,14 @@ fn run() -> Result<()> {
             let library = Library::open(&paths::database()?)?;
             Jellyfin::connect(&library, url, user, key_command)?;
             say!("Connected to {url} as {user}; `clio scan` lists its tracks")
+        }
+        ["massistant", url, token_command @ ..] if !token_command.is_empty() => {
+            let library = Library::open(&paths::database()?)?;
+            let tracks = MusicAssistant::connect(&library, url, token_command)?;
+            say!(
+                "Connected to {url}; `clio scan` lists its {}",
+                counted(tracks, "track")
+            )
         }
         ["tag", "--write", album, release] => tag(album, Some(release), true),
         ["tag", album] => tag(album, None, false),
@@ -210,6 +224,11 @@ fn scan(dirs: &[&str]) -> Result<()> {
     let mut summary = scan::scan(&mut library, &roots, &mut progress)?;
     if dirs.is_empty()
         && let Some(server) = Jellyfin::open(&library)?
+    {
+        server.sync(&mut library, &mut summary, &mut progress)?;
+    }
+    if dirs.is_empty()
+        && let Some(server) = MusicAssistant::open(&library)?
     {
         server.sync(&mut library, &mut summary, &mut progress)?;
     }

@@ -611,13 +611,14 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The tracks the library has from a server: their ids here, by their
-    /// ids there.
-    pub fn known_remote(&self) -> Result<HashMap<String, i64>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT remote_id, id FROM tracks WHERE remote_id IS NOT NULL")?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    /// The tracks the library has from a server, whose paths begin with
+    /// `prefix`: their ids here, by their ids there.
+    pub fn known_remote(&self, prefix: &str) -> Result<HashMap<String, i64>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT remote_id, id FROM tracks
+			 WHERE remote_id IS NOT NULL AND substr(path, 1, length(?1)) = ?1",
+        )?;
+        let rows = stmt.query_map([prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

@@ -202,7 +202,8 @@ impl Jellyfin {
         summary: &mut Summary,
         mut progress: impl FnMut(Progress),
     ) -> Result<()> {
-        let mut known = library.known_remote()?;
+        // Every track that is streamed at a web address is this server's.
+        let mut known = library.known_remote("http")?;
         let mut seen = HashSet::new();
         let mut asked = 0;
         let total = loop {

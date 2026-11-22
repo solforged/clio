@@ -28,6 +28,7 @@ use crate::{
     jellyfin::Jellyfin,
     library::{Album, Artist, Filter, Library, PAGE, Pick, Scope, Stats, Track},
     listenbrainz::Playlist,
+    massistant::MusicAssistant,
     musicbrainz::{Candidate, MusicBrainz, Release},
     paths,
     retag::Written,
@@ -239,8 +240,10 @@ struct App {
     stats: Stats,
     /// The scanned folders.
     roots: Vec<PathBuf>,
-    /// The connected server.
+    /// The connected Jellyfin server.
     server: Option<Arc<Jellyfin>>,
+    /// The connected Music Assistant server.
+    assistant: Option<Arc<MusicAssistant>>,
     tab: Tab,
     /// The search text, shared by the tabs.
     query: String,
@@ -285,6 +288,7 @@ impl App {
             stats: library.stats()?,
             roots: library.roots()?,
             server: Jellyfin::open(&library)?.map(Arc::new),
+            assistant: MusicAssistant::open(&library)?.map(Arc::new),
             waiting: library.waiting()?,
             scrobbling: None,
             library,
@@ -569,14 +573,23 @@ impl App {
         let (id, favorite) = (track.id, !track.favorite);
         // A server's track is marked on its server first, on a thread: the
         // first request of a run waits for the key.
-        if let (Some(remote), Some(server)) = (&track.remote_id, &self.server) {
-            let (remote, server) = (remote.clone(), Arc::clone(server));
+        if let Some(remote) = track.remote_id.clone() {
             let mailbox = self.mailbox.clone();
-            thread::spawn(move || {
-                let marked = server.set_favorite(&remote, favorite);
-                mailbox.post(Wake::Marked(id, favorite, marked));
-            });
-            return Ok(());
+            if MusicAssistant::has(&track.path) {
+                if let Some(server) = self.assistant.clone() {
+                    thread::spawn(move || {
+                        let marked = server.set_favorite(&remote, favorite);
+                        mailbox.post(Wake::Marked(id, favorite, marked));
+                    });
+                    return Ok(());
+                }
+            } else if let Some(server) = self.server.clone() {
+                thread::spawn(move || {
+                    let marked = server.set_favorite(&remote, favorite);
+                    mailbox.post(Wake::Marked(id, favorite, marked));
+                });
+                return Ok(());
+            }
         }
         self.mark(id, favorite)
     }
@@ -599,14 +612,20 @@ impl App {
         if self.server.is_none() {
             self.server = Jellyfin::open(&self.library)?.map(Arc::new);
         }
+        if self.assistant.is_none() {
+            self.assistant = MusicAssistant::open(&self.library)?.map(Arc::new);
+        }
         let (database, mailbox) = (self.database.clone(), self.mailbox.clone());
-        let server = self.server.clone();
+        let (server, assistant) = (self.server.clone(), self.assistant.clone());
         self.scan = Some(Progress { done: 0, total: 0 });
         thread::spawn(move || {
             let summary = Library::open(&database).and_then(|mut library| {
                 let mut progress = |progress| mailbox.post(Wake::Scanning(progress));
                 let mut summary = scan::scan(&mut library, &roots, &mut progress)?;
                 if let Some(server) = &server {
+                    server.sync(&mut library, &mut summary, &mut progress)?;
+                }
+                if let Some(server) = &assistant {
                     server.sync(&mut library, &mut summary, &mut progress)?;
                 }
                 Ok(summary)
@@ -877,11 +896,9 @@ impl App {
             ]
         };
         about.extend(self.roots.iter().map(|root| tilde(root)));
-        about.extend(
-            self.server
-                .iter()
-                .map(|server| host(server.url()).to_owned()),
-        );
+        let servers = self.server.iter().map(|server| server.url());
+        let servers = servers.chain(self.assistant.iter().map(|server| server.url()));
+        about.extend(servers.map(|url| host(url).to_owned()));
         let title = ui::text(spans![
             ui::span("Clio").style("title"),
             "   ",

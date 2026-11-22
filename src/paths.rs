@@ -33,6 +33,16 @@ pub fn log() -> Result<PathBuf> {
     Ok(data_dir()?.join("daemon.log"))
 }
 
+/// The key that names this player to a Sendspin server, beside the database.
+pub fn player_key() -> Result<PathBuf> {
+    Ok(data_dir()?.join("sendspin.key"))
+}
+
+/// The Sendspin servers this player is paired with, beside the database.
+pub fn pairings() -> Result<PathBuf> {
+    Ok(data_dir()?.join("sendspin.json"))
+}
+
 /// Where downloaded tracks are kept, created on demand: `cache` in
 /// `$CLIO_DATA_DIR`, else `clio` in the platform's cache directory.
 pub fn cache() -> Result<PathBuf> {
