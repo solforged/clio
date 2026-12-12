@@ -1,0 +1,12 @@
+# clio player at phone width (390 px): the stacked layout, compact dock and queue.
+size 390 844 3
+appearance dark
+ready
+run "@CLIO@ play album:goldberg"
+run "@CLIO@ player"
+await "Releases"
+shot player-phone-releases
+key Tab
+key Tab
+sleep 400
+shot player-phone-queue

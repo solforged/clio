@@ -1,0 +1,20 @@
+# clio player at desktop width: releases while a box set plays, a filtered library,
+# the tracks view and the queue.
+size 1280 800
+appearance dark
+ready
+run "@CLIO@ play album:goldberg"
+run "@CLIO@ player"
+await "Releases"
+shot player-releases
+type "/"
+type "arnalds"
+key Enter
+await "some kind of peace"
+shot player-filtered
+key Tab
+sleep 400
+shot player-tracks
+key Tab
+sleep 400
+shot player-queue

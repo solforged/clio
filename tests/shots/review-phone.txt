@@ -1,0 +1,7 @@
+# clio review at phone width (390 px).
+size 390 844 3
+appearance dark
+ready
+run "@CLIO@ review"
+await "Recomposed"
+shot review-phone

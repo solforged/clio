@@ -1,0 +1,11 @@
+# clio review at desktop width: an item with two candidate editions, then one with a
+# single candidate whose tags differ.
+size 1280 800
+appearance dark
+ready
+run "@CLIO@ review"
+await "Recomposed"
+shot review-candidates
+type "n"
+await "Rainbows"
+shot review-diff

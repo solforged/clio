@@ -21,6 +21,18 @@ run = "cargo test"
 description = "Build the release clio binary"
 run = "cargo build --release --locked"
 
+[tasks.fixture]
+description = "Rebuild the synthetic fixture library in target/clio-fixture"
+run = "cargo run --quiet --example fixture_library -- target/clio-fixture"
+
+[tasks.shots]
+description = "Render Tern shots of clio's surfaces against the fixture (tests/shots; names select scenarios)"
+run = "tests/shots/run.sh"
+
+[tasks.audit]
+description = "Touch-audit clio's surfaces at phone width (tests/shots/audit)"
+run = "tests/shots/run.sh --audit"
+
 [tasks."tern:link"]
 description = "Link and verify the bundled Tern plugin"
 run = """

@@ -1,0 +1,6 @@
+# Touch audit of clio review's first frame at phone width.
+size 390 844 3
+ready
+run "@CLIO@ review"
+wait 1500
+shot review-phone
