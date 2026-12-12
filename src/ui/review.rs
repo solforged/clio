@@ -249,6 +249,15 @@ enum Outcome {
     Skipped,
 }
 
+impl Outcome {
+    const fn undo_label(&self) -> &'static str {
+        match self {
+            Self::Imported { .. } => "Undo import",
+            Self::Skipped => "Undo skip",
+        }
+    }
+}
+
 /// An item the user settled in this session, which Undo can take back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Settled {
@@ -758,6 +767,21 @@ impl App {
             .size(ButtonSize::Md)
             .title(self.hint("Quit", "Q"))
             .on_click(ReviewMsg::Quit);
+        // The toast's Undo fades after a few seconds; this stays until the next item is settled.
+        // (With the walk over, the done state has its own.)
+        let undo = self
+            .screen
+            .as_ref()
+            .and_then(|_| self.queue.settled.last())
+            .map(|last| {
+                let label = last.outcome.undo_label();
+                self.action(BusyKind::Undo, label)
+                    .key("undo")
+                    .variant("quiet")
+                    .icon("undo")
+                    .title(self.hint(label, "Z"))
+                    .on_click(ReviewMsg::Undo)
+            });
 
         if self.narrow {
             let mut line = ui::row()
@@ -769,6 +793,10 @@ impl App {
             if let Some(reason) = reason {
                 line = line.child(reason);
             }
+            let mut buttons = ui::row().key("buttons").align("center").gap("xs");
+            if let Some(undo) = undo {
+                buttons = buttons.child(undo);
+            }
             ui::col()
                 .key("head")
                 .gap("sm")
@@ -778,7 +806,7 @@ impl App {
                         .justify("between")
                         .align("center")
                         .child(title)
-                        .child(quit),
+                        .child(buttons.child(quit)),
                 )
                 .child(line)
                 .into()
@@ -786,6 +814,9 @@ impl App {
             let mut end = ui::row().key("head_end").align("center").gap("sm");
             if let Some(reason) = reason {
                 end = end.child(reason);
+            }
+            if let Some(undo) = undo {
+                end = end.child(undo);
             }
             ui::row()
                 .key("head")
@@ -1667,10 +1698,7 @@ impl App {
             actions = actions.child(resume);
         }
         if let Some(last) = self.queue.settled.last() {
-            let label = match last.outcome {
-                Outcome::Imported { .. } => "Undo last import",
-                Outcome::Skipped => "Undo last skip",
-            };
+            let label = last.outcome.undo_label();
             actions = actions.child(
                 self.action(BusyKind::Undo, label)
                     .key("undo")
@@ -2780,6 +2808,20 @@ mod tests {
 
         app.notify(Tone::Success, "Imported Tyranny · 2 tracks", None, true);
         reconciles(&app);
+
+        // Once something is settled the head keeps an Undo for it, wide or narrow.
+        assert!(!app.view().plain(100).contains("Undo import"));
+        app.queue.settled.push(Settled {
+            index: 1,
+            outcome: Outcome::Imported { batch_id: 3 },
+            label: "Earlier".to_string(),
+        });
+        reconciles(&app);
+        assert!(app.view().plain(100).contains("Undo import"));
+        app.narrow = true;
+        reconciles(&app);
+        assert!(app.view().plain(100).contains("Undo import"));
+        app.narrow = false;
 
         // No candidates: the as-is row alone, and a plan error where the plan would be.
         let mut bare = app_on(screen(Vec::new()));
