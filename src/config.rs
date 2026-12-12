@@ -97,6 +97,9 @@ pub struct ImportConfig {
     pub mode: ImportMode,
     pub auto_apply_threshold: f64,
     pub languages: Vec<String>,
+    pub fingerprint: bool,
+    pub fetch_art: bool,
+    pub acoustid_api_key: Option<String>,
 }
 
 impl Default for ImportConfig {
@@ -105,7 +108,28 @@ impl Default for ImportConfig {
             mode: ImportMode::Reflink,
             auto_apply_threshold: 0.92,
             languages: vec!["en".to_string()],
+            fingerprint: true,
+            fetch_art: true,
+            acoustid_api_key: None,
         }
+    }
+}
+
+impl ImportConfig {
+    pub fn resolved_acoustid_key(&self) -> Option<String> {
+        self.acoustid_api_key
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("CLIO_ACOUSTID_API_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                std::env::var("ACOUSTID_API_KEY")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
     }
 }
 

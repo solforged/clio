@@ -1,12 +1,14 @@
 use crate::model::{
     AudioFormat, Credit, CreditRole, Idiom, extract_people, extract_role_people, fold_search_text,
 };
+use crate::provider::{CatalogRelease, CatalogTrack, CoverArt};
 use crate::store::ScannedTrack;
 use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
+use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::prelude::{Accessor, ItemKey};
 use lofty::probe::Probe;
-use lofty::tag::Tag;
+use lofty::tag::{ItemValue, Tag, TagItem};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -941,6 +943,168 @@ pub fn write_tag_snapshot(
             "ORIGINAL_COMPOSER",
             after.original_composer.as_deref(),
         )?;
+    }
+
+    Ok(())
+}
+
+/// Writes full MusicBrainz-aligned catalog metadata (tags, works, credits, MBIDs, AcoustID)
+/// and optionally embeds front cover art into `path`.
+pub fn write_catalog_tags(
+    path: &Path,
+    release: &CatalogRelease,
+    track: &CatalogTrack,
+    acoustid_id: Option<&str>,
+    cover: Option<&CoverArt>,
+    embed_art: bool,
+) -> Result<(), TagError> {
+    let mut tagged = Probe::open(path)
+        .map_err(|e| tag_err(path, e))?
+        .read()
+        .map_err(|e| tag_err(path, e))?;
+
+    let file_type = tagged.file_type();
+    if tagged.primary_tag().is_none() {
+        tagged.insert_tag(Tag::new(tagged.primary_tag_type()));
+    }
+    let tag = tagged
+        .primary_tag_mut()
+        .ok_or_else(|| tag_msg(path, "file format does not support writable tags"))?;
+
+    tag.set_title(track.title.clone());
+    set_or_remove_text(tag, ItemKey::TrackArtist, Some(&track.artist));
+    tag.remove_key(ItemKey::TrackArtists);
+    if track.artists.len() > 1 {
+        for a in &track.artists {
+            tag.push(TagItem::new(
+                ItemKey::TrackArtists,
+                ItemValue::Text(a.clone()),
+            ));
+        }
+    }
+
+    set_or_remove_text(tag, ItemKey::AlbumArtist, Some(&release.album_artist));
+    tag.remove_key(ItemKey::AlbumArtists);
+    if release.album_artists.len() > 1 {
+        for a in &release.album_artists {
+            tag.push(TagItem::new(
+                ItemKey::AlbumArtists,
+                ItemValue::Text(a.clone()),
+            ));
+        }
+    }
+
+    tag.set_album(release.title.clone());
+    tag.set_track(track.track_number);
+    tag.set_track_total(track.track_total);
+    tag.set_disk(track.disc_number);
+    tag.set_disk_total(track.disc_total);
+
+    if let Some(y) = release.year {
+        tag.remove_key(ItemKey::Year);
+        set_or_remove_text(tag, ItemKey::RecordingDate, Some(&y.to_string()));
+    }
+    if let Some(oy) = release.original_year {
+        set_or_remove_text(tag, ItemKey::OriginalReleaseDate, Some(&oy.to_string()));
+    }
+    if let Some(label) = &release.label {
+        set_or_remove_text(tag, ItemKey::Label, Some(label));
+    }
+    if let Some(cat) = &release.catalog_number {
+        set_or_remove_text(tag, ItemKey::CatalogNumber, Some(cat));
+    }
+    if let Some(isrc) = &track.isrc {
+        set_or_remove_text(tag, ItemKey::Isrc, Some(isrc));
+    }
+    if let Some(work) = &track.work {
+        set_or_remove_text(tag, ItemKey::Work, Some(work));
+    }
+
+    // MusicBrainz & AcoustID identifiers
+    set_or_remove_text(
+        tag,
+        ItemKey::MusicBrainzReleaseId,
+        Some(&release.mb_release_id),
+    );
+    if let Some(rg) = &release.mb_release_group_id {
+        set_or_remove_text(tag, ItemKey::MusicBrainzReleaseGroupId, Some(rg));
+    }
+    if let Some(rec) = &track.mb_recording_id {
+        set_or_remove_text(tag, ItemKey::MusicBrainzRecordingId, Some(rec));
+    }
+    if let Some(tid) = &track.mb_track_id {
+        set_or_remove_text(tag, ItemKey::MusicBrainzTrackId, Some(tid));
+    }
+    if let Some(wid) = &track.mb_work_id {
+        set_or_remove_text(tag, ItemKey::MusicBrainzWorkId, Some(wid));
+    }
+    if !track.mb_artist_ids.is_empty() {
+        tag.remove_key(ItemKey::MusicBrainzArtistId);
+        for id in &track.mb_artist_ids {
+            tag.push(TagItem::new(
+                ItemKey::MusicBrainzArtistId,
+                ItemValue::Text(id.clone()),
+            ));
+        }
+    }
+    if !release.mb_album_artist_ids.is_empty() {
+        tag.remove_key(ItemKey::MusicBrainzReleaseArtistId);
+        for id in &release.mb_album_artist_ids {
+            tag.push(TagItem::new(
+                ItemKey::MusicBrainzReleaseArtistId,
+                ItemValue::Text(id.clone()),
+            ));
+        }
+    }
+    if let Some(aid) = acoustid_id {
+        set_or_remove_text(tag, ItemKey::AcoustId, Some(aid));
+    }
+
+    // Structured role credits
+    for (key, role) in ROLE_KEYS {
+        let matching: Vec<String> = track
+            .credits
+            .iter()
+            .filter(|c| c.role == role)
+            .map(|c| match &c.instrument {
+                Some(inst) => format!("{} ({inst})", c.name),
+                None => c.name.clone(),
+            })
+            .collect();
+        if !matching.is_empty() {
+            tag.remove_key(key);
+            for val in matching {
+                tag.push(TagItem::new(key, ItemValue::Text(val)));
+            }
+        }
+    }
+
+    if embed_art && let Some(art) = cover {
+        let mime = if art.mime_type == "image/png" {
+            MimeType::Png
+        } else {
+            MimeType::Jpeg
+        };
+        tag.remove_picture_type(PictureType::CoverFront);
+        tag.push_picture(
+            Picture::unchecked(art.bytes.clone())
+                .pic_type(PictureType::CoverFront)
+                .mime_type(mime)
+                .build(),
+        );
+    }
+
+    tagged
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|e| tag_err(path, e))?;
+
+    if let Some(orig_comp) = &track.work_composer
+        && matches!(
+            file_type,
+            FileType::Flac | FileType::Vorbis | FileType::Opus | FileType::Speex
+        )
+    {
+        write_vorbis_comment(path, file_type, "ORIGINAL_COMPOSER", Some(orig_comp))?;
     }
 
     Ok(())

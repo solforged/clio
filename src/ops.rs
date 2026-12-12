@@ -72,16 +72,28 @@ pub enum UndoOp {
         before: Option<String>,
         after: Option<String>,
     },
+    ImportTrack {
+        track_id: i64,
+        rel_path: String,
+        source_path: Option<String>,
+        was_moved: bool,
+        in_place: bool,
+    },
+    ImportCover {
+        rel_path: String,
+    },
 }
 
 impl UndoOp {
-    fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         match self {
             Self::MoveFile { .. } => "move_file",
             Self::MoveCover { .. } => "move_cover",
             Self::WriteTags { .. } => "write_tags",
             Self::SetTrackAttr { .. } => "set_track_attr",
             Self::SetReleaseAttr { .. } => "set_release_attr",
+            Self::ImportTrack { .. } => "import_track",
+            Self::ImportCover { .. } => "import_cover",
         }
     }
 }
@@ -716,6 +728,34 @@ pub fn apply_undo(
                 Some(val) => store.set_release_attr(*release_id, key, val)?,
                 None => store.delete_release_attr(*release_id, key)?,
             },
+            UndoOp::ImportTrack {
+                track_id,
+                rel_path,
+                source_path,
+                was_moved,
+                in_place,
+            } => {
+                let dst = root.join(rel_path);
+                if *was_moved {
+                    if let Some(orig) = source_path
+                        && dst.is_file()
+                    {
+                        move_file_safe(&dst, Path::new(orig))?;
+                        prune_empty_ancestors(dst.parent(), root);
+                    }
+                } else if !*in_place && dst.is_file() {
+                    fs::remove_file(&dst)?;
+                    prune_empty_ancestors(dst.parent(), root);
+                }
+                store.delete_track_and_prune_empty(*track_id)?;
+            }
+            UndoOp::ImportCover { rel_path } => {
+                let path = root.join(rel_path);
+                if path.is_file() {
+                    fs::remove_file(&path)?;
+                    prune_empty_ancestors(path.parent(), root);
+                }
+            }
         }
     }
 

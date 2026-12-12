@@ -16,6 +16,7 @@ use thiserror::Error;
 
 const SCHEMA_V1: &str = include_str!("../migrations/0001_init.sql");
 const SCHEMA_V2: &str = include_str!("../migrations/0002_undo_journal.sql");
+const SCHEMA_V3: &str = include_str!("../migrations/0003_review_queue.sql");
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -150,6 +151,18 @@ pub struct UndoOpRecord {
     pub payload_json: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReviewRow {
+    pub id: i64,
+    pub source_dir: String,
+    pub status: String,
+    pub reason: String,
+    pub best_score: Option<f64>,
+    pub payload_json: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -185,6 +198,10 @@ impl Store {
         if version < 2 {
             conn.execute_batch(SCHEMA_V2)?;
             conn.pragma_update(None, "user_version", 2)?;
+        }
+        if version < 3 {
+            conn.execute_batch(SCHEMA_V3)?;
+            conn.pragma_update(None, "user_version", 3)?;
         }
 
         Ok(Self { conn })
@@ -606,6 +623,196 @@ impl Store {
         self.conn.execute(
             "UPDATE undo_batches SET undone_at = ?1 WHERE id = ?2",
             params![now_secs, batch_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_imported_track(
+        &mut self,
+        track: &ScannedTrack,
+        provenance_source: ProvenanceSource,
+        provenance_confidence: Option<f64>,
+        now_secs: i64,
+    ) -> Result<(i64, i64), StoreError> {
+        let tx = self.conn.transaction()?;
+        upsert_scanned_track(&tx, track, now_secs)?;
+        let (track_id, release_id): (i64, i64) = tx.query_row(
+            "SELECT id, release_id FROM tracks WHERE rel_path = ?1",
+            [&track.rel_path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        tx.execute(
+            "UPDATE tracks SET provenance_source = ?1, provenance_confidence = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                provenance_source.as_str(),
+                provenance_confidence,
+                now_secs,
+                track_id
+            ],
+        )?;
+        tx.execute(
+            "UPDATE releases SET provenance_source = ?1, provenance_confidence = ?2, updated_at = ?3 WHERE id = ?4",
+            params![
+                provenance_source.as_str(),
+                provenance_confidence,
+                now_secs,
+                release_id
+            ],
+        )?;
+        tx.commit()?;
+        Ok((track_id, release_id))
+    }
+
+    pub fn delete_track_and_prune_empty(&mut self, track_id: i64) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let ids: Option<(i64, Option<i64>)> = tx
+            .query_row(
+                "SELECT release_id, work_id FROM tracks WHERE id = ?1",
+                [track_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        tx.execute("DELETE FROM tracks_fts WHERE rowid = ?1", [track_id])?;
+        tx.execute("DELETE FROM tracks WHERE id = ?1", [track_id])?;
+        if let Some((release_id, work_id)) = ids {
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM tracks WHERE release_id = ?1",
+                [release_id],
+                |row| row.get(0),
+            )?;
+            if remaining == 0 {
+                tx.execute("DELETE FROM releases WHERE id = ?1", [release_id])?;
+            }
+            if let Some(wid) = work_id {
+                let w_remaining: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM tracks WHERE work_id = ?1",
+                    [wid],
+                    |row| row.get(0),
+                )?;
+                if w_remaining == 0 {
+                    tx.execute("DELETE FROM works WHERE id = ?1", [wid])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn enqueue_review(
+        &mut self,
+        source_dir: &str,
+        reason: &str,
+        best_score: Option<f64>,
+        payload_json: &str,
+        now_secs: i64,
+    ) -> Result<i64, StoreError> {
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM review_queue WHERE source_dir = ?1 AND status = 'pending'",
+                [source_dir],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            self.conn.execute(
+                "UPDATE review_queue SET reason = ?1, best_score = ?2, payload_json = ?3, updated_at = ?4 WHERE id = ?5",
+                params![reason, best_score, payload_json, now_secs, id],
+            )?;
+            return Ok(id);
+        }
+        self.conn.execute(
+            "INSERT INTO review_queue (source_dir, status, reason, best_score, payload_json, created_at, updated_at)
+             VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?5)",
+            params![source_dir, reason, best_score, payload_json, now_secs],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn list_review_items(&self, status: Option<&str>) -> Result<Vec<ReviewRow>, StoreError> {
+        let sql = match status {
+            Some(_) => {
+                "SELECT id, source_dir, status, reason, best_score, payload_json, created_at, updated_at
+                 FROM review_queue WHERE status = ?1 ORDER BY id ASC"
+            }
+            None => {
+                "SELECT id, source_dir, status, reason, best_score, payload_json, created_at, updated_at
+                 FROM review_queue ORDER BY id ASC"
+            }
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let mapper = |row: &rusqlite::Row<'_>| {
+            Ok(ReviewRow {
+                id: row.get(0)?,
+                source_dir: row.get(1)?,
+                status: row.get(2)?,
+                reason: row.get(3)?,
+                best_score: row.get(4)?,
+                payload_json: row.get(5)?,
+                created_at: row.get(6)?,
+                updated_at: row.get(7)?,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(st) = status {
+            for r in stmt.query_map([st], mapper)? {
+                out.push(r?);
+            }
+        } else {
+            for r in stmt.query_map([], mapper)? {
+                out.push(r?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn load_review_item(&self, id: i64) -> Result<Option<ReviewRow>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT id, source_dir, status, reason, best_score, payload_json, created_at, updated_at
+                 FROM review_queue WHERE id = ?1",
+                [id],
+                |row| {
+                    Ok(ReviewRow {
+                        id: row.get(0)?,
+                        source_dir: row.get(1)?,
+                        status: row.get(2)?,
+                        reason: row.get(3)?,
+                        best_score: row.get(4)?,
+                        payload_json: row.get(5)?,
+                        created_at: row.get(6)?,
+                        updated_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn update_review_status(
+        &mut self,
+        id: i64,
+        status: &str,
+        now_secs: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE review_queue SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![status, now_secs, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_review_payload(
+        &mut self,
+        id: i64,
+        reason: &str,
+        best_score: Option<f64>,
+        payload_json: &str,
+        now_secs: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE review_queue SET reason = ?1, best_score = ?2, payload_json = ?3, updated_at = ?4 WHERE id = ?5",
+            params![reason, best_score, payload_json, now_secs, id],
         )?;
         Ok(())
     }

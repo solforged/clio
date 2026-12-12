@@ -1,10 +1,15 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use clio::config::{LoadedConfig, PathPreset};
+use clio::config::{ImportMode, LoadedConfig, PathPreset};
+use clio::import::{
+    ImportOptions, ImportReport, ReviewSummary, add_review_mbid_candidate, apply_review_as_is,
+    apply_review_candidate, import_paths, list_reviews, load_review_payload, skip_review_item,
+};
 use clio::model::{CreditRole, ReleaseDetail, ReleaseRow, TrackRow};
 use clio::ops::{
     AttrEdit, AttrScope, OrganizePlan, RetagPlan, apply_attr, apply_organize, apply_retag,
     apply_undo, plan_organize, plan_retag,
 };
+use clio::provider::{CachedHttpClient, HttpTransport};
 use clio::query::Query;
 use clio::scan::{ScanOptions, ScanReport, scan_library};
 use clio::store::{ListOptions, SortBy, Store, UndoBatchInfo};
@@ -81,6 +86,94 @@ impl From<PresetArg> for PathPreset {
             PresetArg::NasDepth5 => Self::NasDepth5,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ImportModeArg {
+    Reflink,
+    Copy,
+    Move,
+    #[value(name = "in-place")]
+    InPlace,
+}
+
+impl From<ImportModeArg> for ImportMode {
+    fn from(value: ImportModeArg) -> Self {
+        match value {
+            ImportModeArg::Reflink => Self::Reflink,
+            ImportModeArg::Copy => Self::Copy,
+            ImportModeArg::Move => Self::Move,
+            ImportModeArg::InPlace => Self::InPlace,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct ImportArgs {
+    /// File placement mode (`reflink`, `copy`, `move`, or `in-place`).
+    #[arg(long, value_enum)]
+    mode: Option<ImportModeArg>,
+    /// Shorthand for `--mode move`.
+    #[arg(long = "move", conflicts_with = "mode")]
+    move_files: bool,
+    /// Override layout preset (`simple` or `nas-depth5`).
+    #[arg(long, value_enum)]
+    preset: Option<PresetArg>,
+    /// Import directly using existing local tags without online lookups.
+    #[arg(long = "as-is", alias = "no-autotag")]
+    as_is: bool,
+    /// Always queue incoming releases into `clio review` instead of auto-applying.
+    #[arg(long)]
+    review: bool,
+    /// Skip all online provider requests (MusicBrainz, AcoustID, Cover Art Archive).
+    #[arg(long)]
+    offline: bool,
+    /// Skip in-process Chromaprint audio fingerprinting.
+    #[arg(long)]
+    no_fingerprint: bool,
+    /// Skip Cover Art Archive lookups.
+    #[arg(long)]
+    no_art: bool,
+    /// Match and preview without modifying files or database.
+    #[arg(long)]
+    dry_run: bool,
+    /// Attach release-level flexible attribute(s) (`key=value`, repeatable).
+    #[arg(short = 's', long = "set")]
+    set: Vec<String>,
+    /// Incoming files or folders to import.
+    #[arg(required = true)]
+    paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct ReviewArgs {
+    /// List queued review items without launching interactive mode.
+    #[arg(long)]
+    list: bool,
+    /// Include already-applied and skipped items with `--list`.
+    #[arg(long)]
+    all: bool,
+    /// Apply a candidate for a queued review ID non-interactively.
+    #[arg(long)]
+    apply: Option<i64>,
+    /// 1-based candidate index to use with `--apply` (default: 1).
+    #[arg(long, default_value_t = 1)]
+    candidate: usize,
+    /// Import a queued review ID using its existing local tags.
+    #[arg(long = "as-is")]
+    as_is: Option<i64>,
+    /// Look up an explicit MusicBrainz release ID and attach it to a queued review ID.
+    #[arg(long, num_args = 2, value_names = ["REVIEW_ID", "MBID"])]
+    mbid: Option<Vec<String>>,
+    /// Mark a queued review ID as skipped.
+    #[arg(long)]
+    skip: Option<i64>,
+    /// Attach release-level flexible attribute(s) (`key=value`, repeatable).
+    #[arg(short = 's', long = "set")]
+    set: Vec<String>,
+    /// Override layout preset (`simple` or `nas-depth5`).
+    #[arg(long, value_enum)]
+    preset: Option<PresetArg>,
 }
 
 #[derive(Debug, Args)]
@@ -244,10 +337,10 @@ enum Command {
         /// Specific batch ID to revert (defaults to the latest active batch).
         batch_id: Option<i64>,
     },
-    /// Import incoming files into the library (Slice 3).
-    Import { paths: Vec<PathBuf> },
-    /// Resolve queued uncertain matches interactively (Slice 3).
-    Review,
+    /// Import incoming files into the library (non-blocking with review queue).
+    Import(Box<ImportArgs>),
+    /// Inspect and resolve queued uncertain matches.
+    Review(ReviewArgs),
     /// Play tracks matching a query (Slice 4).
     Play { terms: Vec<String> },
     /// Toggle pause on active playback (Slice 4).
@@ -635,9 +728,186 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
-        Command::Import { .. }
-        | Command::Review
-        | Command::Play { .. }
+        Command::Import(args) => {
+            if let Some(p) = args.preset {
+                loaded.config.library.preset = p.into();
+            }
+            let mut opts = ImportOptions::from_config(&loaded.config);
+            if let Some(m) = args.mode {
+                opts.mode = m.into();
+            } else if args.move_files {
+                opts.mode = ImportMode::Move;
+            }
+            opts.no_autotag = args.as_is;
+            opts.force_review = args.review;
+            opts.offline = args.offline;
+            if args.no_fingerprint {
+                opts.fingerprint = false;
+            }
+            if args.no_art {
+                opts.fetch_art = false;
+            }
+            opts.dry_run = args.dry_run;
+            for spec in &args.set {
+                opts.extra_attrs
+                    .push(AttrEdit::parse_set(spec).map_err(|e| e.to_string())?);
+            }
+
+            let http = if !opts.no_autotag && !opts.offline {
+                Some(
+                    CachedHttpClient::new(Some(&loaded.paths.cache_dir))
+                        .map_err(|e| e.to_string())?,
+                )
+            } else {
+                None
+            };
+            let mut store = Store::open(&loaded.paths.database_file).map_err(|e| e.to_string())?;
+            let root = loaded.config.library.root.clone();
+            let report = import_paths(
+                &mut store,
+                &loaded.config,
+                &root,
+                &args.paths,
+                &opts,
+                http.as_ref().map(|h| h as &dyn HttpTransport),
+            )
+            .map_err(|e| e.to_string())?;
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                print_import_report(&report);
+            }
+            Ok(())
+        }
+        Command::Review(args) => {
+            if let Some(p) = args.preset {
+                loaded.config.library.preset = p.into();
+            }
+            let mut extra_attrs = Vec::new();
+            for spec in &args.set {
+                let edit = AttrEdit::parse_set(spec).map_err(|e| e.to_string())?;
+                if let Some(v) = edit.value {
+                    extra_attrs.push((edit.key, v));
+                }
+            }
+
+            let mut store = Store::open(&loaded.paths.database_file).map_err(|e| e.to_string())?;
+            let root = loaded.config.library.root.clone();
+
+            if let Some(id) = args.skip {
+                skip_review_item(&mut store, id).map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(r#"{{"review_id":{id},"status":"skipped"}}"#);
+                } else {
+                    println!("Skipped review item #{id}.");
+                }
+                return Ok(());
+            }
+
+            if let Some(pair) = &args.mbid {
+                let review_id: i64 = pair[0]
+                    .parse()
+                    .map_err(|_| format!("invalid review ID: `{}`", pair[0]))?;
+                let http = CachedHttpClient::new(Some(&loaded.paths.cache_dir))
+                    .map_err(|e| e.to_string())?;
+                let payload = add_review_mbid_candidate(&mut store, review_id, &pair[1], &http)
+                    .map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                    );
+                } else if let Some(top) = payload.candidates.first() {
+                    println!(
+                        "Added candidate #1 for review #{review_id}: {} — {} ({:.0}%)",
+                        top.release.album_artist,
+                        top.release.title,
+                        top.score * 100.0
+                    );
+                }
+                return Ok(());
+            }
+
+            if let Some(id) = args.as_is {
+                let summary =
+                    apply_review_as_is(&mut store, &loaded.config, &root, id, &extra_attrs)
+                        .map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "Imported review #{id} as-is: {} — {} ({} track(s)) -> {} (undo: clio undo {})",
+                        summary.album_artist,
+                        summary.release_title,
+                        summary.track_count,
+                        summary.dest_dir,
+                        summary.batch_id.unwrap_or(0)
+                    );
+                }
+                return Ok(());
+            }
+
+            if let Some(id) = args.apply {
+                let idx = args.candidate.saturating_sub(1);
+                let http = CachedHttpClient::new(Some(&loaded.paths.cache_dir))
+                    .map_err(|e| e.to_string())?;
+                let summary = apply_review_candidate(
+                    &mut store,
+                    &loaded.config,
+                    &root,
+                    id,
+                    idx,
+                    &extra_attrs,
+                    Some(&http),
+                )
+                .map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "Imported review #{id}: {} — {} ({} track(s)) -> {} (undo: clio undo {})",
+                        summary.album_artist,
+                        summary.release_title,
+                        summary.track_count,
+                        summary.dest_dir,
+                        summary.batch_id.unwrap_or(0)
+                    );
+                }
+                return Ok(());
+            }
+
+            if args.list || cli.json || !io::stdin().is_terminal() {
+                let items = list_reviews(&store, args.all).map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    print_review_list(&items);
+                }
+                return Ok(());
+            }
+
+            run_interactive_review(
+                &mut store,
+                &loaded.config,
+                &root,
+                &loaded.paths.cache_dir,
+                &extra_attrs,
+            )
+        }
+        Command::Play { .. }
         | Command::Pause
         | Command::Next
         | Command::Prev
@@ -1043,4 +1313,253 @@ fn format_specs(
         parts.push(format!("{kbps}kbps"));
     }
     parts.join(" ")
+}
+
+fn print_import_report(report: &ImportReport) {
+    println!(
+        "Import finished in {} ms — {} imported, {} queued for review, {} error(s).",
+        report.elapsed_ms,
+        report.imported.len(),
+        report.queued.len(),
+        report.errors.len()
+    );
+    for item in &report.imported {
+        let score = item
+            .score
+            .map(|s| format!(" ({:.0}%)", s * 100.0))
+            .unwrap_or_default();
+        let undo = item
+            .batch_id
+            .map(|id| format!(" · undo: clio undo {id}"))
+            .unwrap_or_default();
+        println!(
+            "  + {} — {} [{}]{score} ({} track(s)) -> {}{undo}",
+            item.album_artist,
+            item.release_title,
+            item.provenance.as_str(),
+            item.track_count,
+            item.dest_dir
+        );
+    }
+    for q in &report.queued {
+        let id = q.review_id.map(|i| format!("#{i} ")).unwrap_or_default();
+        let top = q
+            .top_candidate
+            .as_deref()
+            .map(|t| format!(" · top: {t}"))
+            .unwrap_or_default();
+        println!(
+            "  ? {id}{} [{}] ({} track(s)){top}",
+            q.source_dir.display(),
+            q.reason,
+            q.track_count
+        );
+    }
+    if !report.queued.is_empty() {
+        println!("Run `clio review` to resolve queued releases.");
+    }
+    for err in &report.errors {
+        eprintln!("  ! {err}");
+    }
+}
+
+fn print_review_list(items: &[ReviewSummary]) {
+    if items.is_empty() {
+        println!("Review queue is empty.");
+        return;
+    }
+    for item in items {
+        let score = item
+            .best_score
+            .map(|s| format!("{:.0}%", s * 100.0))
+            .unwrap_or_else(|| " --".to_string());
+        let top = item.top_candidate.as_deref().unwrap_or("no candidates");
+        println!(
+            "  #{:<4} [{:<7}] {:<24} {:>4}  {} ({} track(s)) · {top}",
+            item.id, item.status, item.reason, score, item.source_dir, item.track_count
+        );
+    }
+}
+
+fn run_interactive_review(
+    store: &mut Store,
+    config: &clio::config::Config,
+    root: &std::path::Path,
+    cache_dir: &std::path::Path,
+    base_attrs: &[(String, String)],
+) -> Result<(), String> {
+    let pending = list_reviews(store, false).map_err(|e| e.to_string())?;
+    if pending.is_empty() {
+        println!("Review queue is empty.");
+        return Ok(());
+    }
+
+    let http = CachedHttpClient::new(Some(cache_dir)).map_err(|e| e.to_string())?;
+
+    for item in pending {
+        let mut session_attrs = base_attrs.to_vec();
+        loop {
+            let (row, payload) = load_review_payload(store, item.id).map_err(|e| e.to_string())?;
+            println!();
+            println!(
+                "=== Review #{} [{}] {} ({} track(s)) ===",
+                row.id,
+                row.reason,
+                row.source_dir,
+                payload.group.files.len()
+            );
+            for (idx, f) in payload.group.files.iter().enumerate() {
+                println!(
+                    "  {:>2}. {} — {} ({})",
+                    idx + 1,
+                    f.artist.as_deref().unwrap_or("?"),
+                    f.title.as_deref().unwrap_or(&f.file_name),
+                    format_duration(f.length_ms)
+                );
+            }
+            if payload.candidates.is_empty() {
+                println!("  Candidates: none");
+            } else {
+                println!("  Candidates:");
+                for (idx, c) in payload.candidates.iter().enumerate() {
+                    let year = c
+                        .release
+                        .year
+                        .map(|y| y.to_string())
+                        .unwrap_or_else(|| "----".into());
+                    println!(
+                        "    [{}] {:.0}%  {} — {} ({year}) [{}] · {}",
+                        idx + 1,
+                        c.score * 100.0,
+                        c.release.album_artist,
+                        c.release.title,
+                        c.release.mb_release_id,
+                        c.reasons.join(", ")
+                    );
+                }
+            }
+            if !session_attrs.is_empty() {
+                let s = session_attrs
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("  Attrs: {s}");
+            }
+
+            print!(
+                "[a]pply #1  [1-9] pick  [u]se as-is  [m]bid  [s]et attr  [k]eep  [x]skip  [q]uit > "
+            );
+            io::stdout().flush().map_err(|e| e.to_string())?;
+            let mut line = String::new();
+            io::stdin()
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?;
+            let choice = line.trim();
+
+            match choice {
+                "a" | "A" => {
+                    if payload.candidates.is_empty() {
+                        println!("No candidates to apply; enter `u` (as-is) or `m` (MBID).");
+                        continue;
+                    }
+                    let summary = apply_review_candidate(
+                        store,
+                        config,
+                        root,
+                        row.id,
+                        0,
+                        &session_attrs,
+                        Some(&http),
+                    )
+                    .map_err(|e| e.to_string())?;
+                    println!(
+                        "Imported {} — {} -> {} (undo: clio undo {})",
+                        summary.album_artist,
+                        summary.release_title,
+                        summary.dest_dir,
+                        summary.batch_id.unwrap_or(0)
+                    );
+                    break;
+                }
+                "u" | "U" => {
+                    let summary = apply_review_as_is(store, config, root, row.id, &session_attrs)
+                        .map_err(|e| e.to_string())?;
+                    println!(
+                        "Imported as-is: {} — {} -> {} (undo: clio undo {})",
+                        summary.album_artist,
+                        summary.release_title,
+                        summary.dest_dir,
+                        summary.batch_id.unwrap_or(0)
+                    );
+                    break;
+                }
+                "m" | "M" => {
+                    print!("MusicBrainz release MBID > ");
+                    io::stdout().flush().map_err(|e| e.to_string())?;
+                    let mut mbid = String::new();
+                    io::stdin()
+                        .read_line(&mut mbid)
+                        .map_err(|e| e.to_string())?;
+                    match add_review_mbid_candidate(store, row.id, mbid.trim(), &http) {
+                        Ok(_) => println!("Loaded MusicBrainz release as candidate #1."),
+                        Err(e) => eprintln!("Lookup failed: {e}"),
+                    }
+                }
+                "s" | "S" => {
+                    print!("Attribute (key=value) > ");
+                    io::stdout().flush().map_err(|e| e.to_string())?;
+                    let mut spec = String::new();
+                    io::stdin()
+                        .read_line(&mut spec)
+                        .map_err(|e| e.to_string())?;
+                    match AttrEdit::parse_set(spec.trim()) {
+                        Ok(AttrEdit {
+                            key,
+                            value: Some(v),
+                        }) => session_attrs.push((key, v)),
+                        Ok(_) => println!("Empty value ignored."),
+                        Err(e) => eprintln!("{e}"),
+                    }
+                }
+                "k" | "K" | "" => {
+                    println!("Kept review #{} pending.", row.id);
+                    break;
+                }
+                "x" | "X" => {
+                    skip_review_item(store, row.id).map_err(|e| e.to_string())?;
+                    println!("Skipped review #{}.", row.id);
+                    break;
+                }
+                "q" | "Q" => return Ok(()),
+                other => {
+                    if let Ok(n) = other.parse::<usize>()
+                        && n >= 1
+                        && n <= payload.candidates.len()
+                    {
+                        let summary = apply_review_candidate(
+                            store,
+                            config,
+                            root,
+                            row.id,
+                            n - 1,
+                            &session_attrs,
+                            Some(&http),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        println!(
+                            "Imported {} — {} -> {} (undo: clio undo {})",
+                            summary.album_artist,
+                            summary.release_title,
+                            summary.dest_dir,
+                            summary.batch_id.unwrap_or(0)
+                        );
+                        break;
+                    }
+                    println!("Unrecognized choice `{other}`.");
+                }
+            }
+        }
+    }
+    Ok(())
 }

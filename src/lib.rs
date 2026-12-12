@@ -1,7 +1,10 @@
 pub mod config;
+pub mod import;
+pub mod matcher;
 pub mod model;
 pub mod ops;
 pub mod paths;
+pub mod provider;
 pub mod query;
 pub mod scan;
 pub mod store;
