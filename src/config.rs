@@ -208,7 +208,10 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    pub fn resolve(config_override: Option<&Path>) -> Result<Self, ConfigError> {
+    pub fn resolve(
+        config_override: Option<&Path>,
+        db_override: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
         let dirs =
             ProjectDirs::from("io", "solforged", "clio").ok_or(ConfigError::NoProjectDirs)?;
         let config_file = match config_override {
@@ -217,7 +220,12 @@ impl AppPaths {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| dirs.config_dir().join("config.toml")),
         };
-        let database_file = dirs.data_local_dir().join("library.db");
+        let database_file = match db_override {
+            Some(path) => path.to_path_buf(),
+            None => std::env::var_os("CLIO_DB")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| dirs.data_local_dir().join("library.db")),
+        };
         let cache_dir = dirs.cache_dir().to_path_buf();
         let socket_path = dirs
             .runtime_dir()
@@ -241,8 +249,11 @@ pub struct LoadedConfig {
 }
 
 impl LoadedConfig {
-    pub fn load(config_override: Option<&Path>) -> Result<Self, ConfigError> {
-        let paths = AppPaths::resolve(config_override)?;
+    pub fn load(
+        config_override: Option<&Path>,
+        db_override: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        let paths = AppPaths::resolve(config_override, db_override)?;
         if !paths.config_file.exists() {
             if config_override.is_some() {
                 return Err(ConfigError::MissingExplicitPath(paths.config_file));
@@ -304,7 +315,7 @@ auto_apply_threshold = 0.95
     #[test]
     fn missing_explicit_config_returns_error() {
         let missing = Path::new("/tmp/clio-definitely-does-not-exist-config.toml");
-        let err = LoadedConfig::load(Some(missing)).unwrap_err();
+        let err = LoadedConfig::load(Some(missing), None).unwrap_err();
         assert!(matches!(err, ConfigError::MissingExplicitPath(_)));
     }
 }
