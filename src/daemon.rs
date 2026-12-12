@@ -145,6 +145,15 @@ pub enum DaemonRequest {
     },
     Shuffle,
     ClearQueue,
+    /// Takes the entry at a 0-based position out of the queue.
+    Remove {
+        index: usize,
+    },
+    /// Moves the entry at `from` so it ends up at `to` (both 0-based).
+    Move {
+        from: usize,
+        to: usize,
+    },
     Subscribe,
     Shutdown,
 }
@@ -693,6 +702,8 @@ impl DaemonEngine {
                 self.publish_state();
                 (self.ok_response(None), false)
             }
+            DaemonRequest::Remove { index } => (self.remove_entry(index).await, false),
+            DaemonRequest::Move { from, to } => (self.move_entry(from, to), false),
             DaemonRequest::Subscribe => (self.ok_response(None), false),
             DaemonRequest::Shutdown => {
                 self.flush_listen();
@@ -701,6 +712,64 @@ impl DaemonEngine {
                 (self.ok_response(None), true)
             }
         }
+    }
+
+    /// Removes a queue entry. Taking out the current one replaces what plays: playback moves on to
+    /// the next entry and stops when there is none; a paused or stopped queue keeps the next entry
+    /// waiting at its start.
+    async fn remove_entry(&mut self, index: usize) -> DaemonResponse {
+        let Some(removed) = self.queue.remove(index) else {
+            return DaemonResponse::Err {
+                message: format!(
+                    "no queue entry at position {} (the queue has {})",
+                    index + 1,
+                    self.queue.len()
+                ),
+            };
+        };
+        let mut failure = None;
+        if removed.was_current {
+            let was_playing = self.state == PlaybackStatusKind::Playing;
+            let _ = self.backend.stop().await;
+            self.flush_listen();
+            self.loaded_in_backend = false;
+            self.position_ms = 0;
+            self.anchor_unix_ms = unix_now_ms();
+            match self.queue.cursor {
+                None => self.state = PlaybackStatusKind::Stopped,
+                Some(_) if was_playing => {
+                    if let Err(message) = self.load_current(0).await {
+                        self.state = PlaybackStatusKind::Stopped;
+                        failure = Some(message);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        self.persist();
+        self.publish_queue_changed();
+        self.publish_state();
+        match failure {
+            Some(message) => DaemonResponse::Err { message },
+            None => self.ok_response(None),
+        }
+    }
+
+    fn move_entry(&mut self, from: usize, to: usize) -> DaemonResponse {
+        if !self.queue.move_entry(from, to) {
+            return DaemonResponse::Err {
+                message: format!(
+                    "cannot move queue position {} to {} (the queue has {})",
+                    from + 1,
+                    to + 1,
+                    self.queue.len()
+                ),
+            };
+        }
+        self.persist();
+        self.publish_queue_changed();
+        self.publish_state();
+        self.ok_response(None)
     }
 
     async fn enqueue_and_play(

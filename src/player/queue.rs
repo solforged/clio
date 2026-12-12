@@ -68,6 +68,15 @@ pub struct Queue {
     pub repeat: RepeatMode,
 }
 
+/// An entry taken out of the queue by [`Queue::remove`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Removed {
+    pub entry: QueueEntry,
+    /// The entry was the current one, so whatever was loaded for it must be replaced.
+    /// `Queue::cursor` already names the entry that followed it, if any.
+    pub was_current: bool,
+}
+
 impl Queue {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
@@ -166,6 +175,57 @@ impl Queue {
         } else {
             None
         }
+    }
+
+    /// Takes the entry at `index` out of the queue, or `None` past the end.
+    ///
+    /// An entry before the cursor shifts it back so it keeps naming the same entry. Removing the
+    /// current entry hands the cursor to the entry that followed it: the one now at `index`, else
+    /// the first when the whole queue repeats, else none (the queue has run out).
+    pub fn remove(&mut self, index: usize) -> Option<Removed> {
+        if index >= self.entries.len() {
+            return None;
+        }
+        let entry = self.entries.remove(index);
+        let mut was_current = false;
+        match self.cursor {
+            Some(cur) if cur == index => {
+                was_current = true;
+                self.cursor = if index < self.entries.len() {
+                    Some(index)
+                } else if self.repeat == RepeatMode::All && !self.entries.is_empty() {
+                    Some(0)
+                } else {
+                    None
+                };
+            }
+            Some(cur) if index < cur => self.cursor = Some(cur - 1),
+            _ => {}
+        }
+        Some(Removed { entry, was_current })
+    }
+
+    /// Moves the entry at `from` so it ends up at `to`, keeping the cursor on the same entry.
+    /// Returns false, changing nothing, when either position is past the end.
+    pub fn move_entry(&mut self, from: usize, to: usize) -> bool {
+        let len = self.entries.len();
+        if from >= len || to >= len {
+            return false;
+        }
+        let entry = self.entries.remove(from);
+        self.entries.insert(to, entry);
+        self.cursor = self.cursor.map(|cur| {
+            if cur == from {
+                to
+            } else if from < cur && cur <= to {
+                cur - 1
+            } else if to <= cur && cur < from {
+                cur + 1
+            } else {
+                cur
+            }
+        });
+        true
     }
 
     /// Shuffles queue items while keeping contiguous movements of the same `(release_id, work_id)`
@@ -282,6 +342,86 @@ mod tests {
             let pos5 = ids.iter().position(|&id| id == 5).unwrap();
             assert_eq!(&ids[pos5..pos5 + 2], &[5, 6]);
         }
+    }
+
+    fn queue_of(len: i64, cursor: usize) -> Queue {
+        let mut q = Queue::default();
+        q.replace(
+            (1..=len)
+                .map(|id| entry(id, 1, None, &format!("Track {id}")))
+                .collect(),
+        );
+        q.jump(cursor);
+        q
+    }
+
+    fn current_id(q: &Queue) -> Option<i64> {
+        q.current().map(|e| e.track_id)
+    }
+
+    #[test]
+    fn removing_around_the_cursor_keeps_the_current_entry() {
+        let mut q = queue_of(4, 2);
+        let before = q.remove(0).unwrap();
+        assert!(!before.was_current);
+        assert_eq!((q.cursor, current_id(&q)), (Some(1), Some(3)));
+
+        assert!(!q.remove(2).unwrap().was_current);
+        assert_eq!((q.cursor, current_id(&q)), (Some(1), Some(3)));
+
+        assert!(q.remove(9).is_none());
+        assert_eq!(q.len(), 2);
+    }
+
+    #[test]
+    fn removing_the_current_entry_hands_over_to_its_successor_or_runs_out() {
+        let mut q = queue_of(4, 1);
+        let gone = q.remove(1).unwrap();
+        assert!(gone.was_current);
+        assert_eq!(gone.entry.track_id, 2);
+        assert_eq!((q.cursor, current_id(&q)), (Some(1), Some(3)));
+
+        let mut q = queue_of(3, 2);
+        assert!(q.remove(2).unwrap().was_current);
+        assert_eq!(q.cursor, None);
+
+        let mut q = queue_of(3, 2);
+        q.repeat = RepeatMode::All;
+        assert!(q.remove(2).unwrap().was_current);
+        assert_eq!((q.cursor, current_id(&q)), (Some(0), Some(1)));
+
+        let mut q = queue_of(1, 0);
+        q.repeat = RepeatMode::All;
+        assert!(q.remove(0).unwrap().was_current);
+        assert_eq!(q.cursor, None);
+    }
+
+    #[test]
+    fn moving_an_entry_keeps_the_cursor_on_the_same_entry() {
+        let len = 5;
+        for cursor in 0..len as usize {
+            for from in 0..len as usize {
+                for to in 0..len as usize {
+                    let mut q = queue_of(len, cursor);
+                    let playing = current_id(&q);
+                    assert!(q.move_entry(from, to));
+                    assert_eq!(q.entries[to].track_id, from as i64 + 1);
+                    assert_eq!(
+                        current_id(&q),
+                        playing,
+                        "move {from}->{to}, cursor {cursor}"
+                    );
+                }
+            }
+        }
+
+        let mut q = queue_of(3, 1);
+        assert!(!q.move_entry(1, 3));
+        assert!(!q.move_entry(3, 0));
+        assert_eq!(
+            q.entries.iter().map(|e| e.track_id).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
     }
 
     #[test]

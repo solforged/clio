@@ -292,3 +292,110 @@ fn mpv_ipc_backend_plays_and_pauses_when_mpv_installed() {
         .unwrap();
     assert!(stop.status.success());
 }
+
+#[test]
+fn queue_edit_flags_reject_invalid_combinations_at_parse_time() {
+    let bin = env!("CARGO_BIN_EXE_clio");
+    for args in [
+        &["queue", "--move", "2"][..],
+        &["queue", "--to", "1"],
+        &["queue", "--remove", "0"],
+        &["queue", "--remove", "1", "--clear"],
+        &["queue", "--move", "1", "--to", "2", "--shuffle"],
+        &["queue", "--remove", "1", "--move", "2", "--to", "3"],
+    ] {
+        let out = Command::new(bin).args(args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "{args:?} should be a usage error"
+        );
+    }
+}
+
+#[test]
+fn cli_queue_move_and_remove_follow_the_current_entry() {
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("music");
+    let db = dir.path().join("library.db");
+    let sock = dir.path().join("clio.sock");
+    let cfg = dir.path().join("config.toml");
+    fs::write(&cfg, format!("[library]\nroot = \"{}\"\n", root.display())).unwrap();
+    for (n, title) in ["Alpha", "Bravo", "Charlie"].into_iter().enumerate() {
+        write_wav(
+            &root.join(format!("Trio/{:02} {title}.wav", n + 1)),
+            5,
+            title,
+            "Tester",
+            "Trio",
+            None,
+            n as u32 + 1,
+        );
+    }
+
+    let bin = env!("CARGO_BIN_EXE_clio");
+    let clio = |args: &[&str]| {
+        Command::new(bin)
+            .env("CLIO_NULL_BACKEND", "1")
+            .env("CLIO_NO_MPRIS", "1")
+            .args(["--config", cfg.to_str().unwrap()])
+            .args(["--db", db.to_str().unwrap()])
+            .args(["--socket", sock.to_str().unwrap()])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let queue = |args: &[&str]| -> (Vec<String>, serde_json::Value) {
+        let out = clio(&[&["--json", "queue"], args].concat());
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let titles = v["queue"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["title"].as_str().unwrap().to_string())
+            .collect();
+        (titles, v["snapshot"].clone())
+    };
+
+    assert!(clio(&["scan"]).status.success());
+    assert!(clio(&["play", "trio"]).status.success());
+
+    // Moving another entry past the playing one keeps the cursor on it.
+    let (titles, snap) = queue(&["--move", "3", "--to", "1"]);
+    assert_eq!(titles, ["Charlie", "Alpha", "Bravo"]);
+    assert_eq!(
+        (snap["cursor"].as_u64(), snap["current"]["title"].as_str()),
+        (Some(1), Some("Alpha"))
+    );
+
+    // Removing an entry before it shifts the cursor and leaves playback alone.
+    let (titles, snap) = queue(&["--remove", "1"]);
+    assert_eq!(titles, ["Alpha", "Bravo"]);
+    assert_eq!(
+        (snap["cursor"].as_u64(), snap["state"].as_str()),
+        (Some(0), Some("playing"))
+    );
+
+    // Removing the playing entry moves playback on to the next one.
+    let (titles, snap) = queue(&["--remove", "1"]);
+    assert_eq!(titles, ["Bravo"]);
+    assert_eq!(snap["current"]["title"], "Bravo");
+    assert_eq!(snap["state"], "playing");
+
+    // Removing the last one stops.
+    let (titles, snap) = queue(&["--remove", "1"]);
+    assert!(titles.is_empty());
+    assert_eq!(snap["state"], "stopped");
+    assert!(snap["current"].is_null());
+
+    let missing = clio(&["queue", "--remove", "1"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no queue entry at position 1"));
+
+    let _ = clio(&["daemon", "--stop"]);
+}

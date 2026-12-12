@@ -23,6 +23,7 @@ use clio::ui::{
     print_tracks, review::run_tsp_review,
 };
 use std::io::{self, IsTerminal, Write};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -405,6 +406,24 @@ enum Command {
         /// Set repeat mode (`off`, `all`, or `one`).
         #[arg(long)]
         repeat: Option<String>,
+        /// Remove the entry at this 1-based position.
+        #[arg(
+            long,
+            value_name = "N",
+            conflicts_with_all = ["clear", "shuffle", "repeat", "move_from", "to"]
+        )]
+        remove: Option<NonZeroUsize>,
+        /// Move the entry at this 1-based position to the position given by `--to`.
+        #[arg(
+            long = "move",
+            value_name = "FROM",
+            requires = "to",
+            conflicts_with_all = ["clear", "shuffle", "repeat"]
+        )]
+        move_from: Option<NonZeroUsize>,
+        /// The 1-based position `--move` puts the entry at.
+        #[arg(long, value_name = "TO", requires = "move_from")]
+        to: Option<NonZeroUsize>,
     },
     /// Stream live playback and queue events (newline-delimited JSON with `--jsonl`).
     Events {
@@ -1133,6 +1152,9 @@ fn run(cli: Cli) -> Result<(), String> {
             clear,
             shuffle,
             repeat,
+            remove,
+            move_from,
+            to,
         } => {
             if clear {
                 let resp = run_async(send_request(
@@ -1158,6 +1180,18 @@ fn run(cli: Cli) -> Result<(), String> {
                     &spawn_ctx,
                     &DaemonRequest::Shuffle,
                 ))?;
+                let _ = unwrap_daemon_ok(resp)?;
+            }
+            let edit = match (remove, move_from, to) {
+                (Some(n), _, _) => Some(DaemonRequest::Remove { index: n.get() - 1 }),
+                (None, Some(from), Some(to)) => Some(DaemonRequest::Move {
+                    from: from.get() - 1,
+                    to: to.get() - 1,
+                }),
+                _ => None,
+            };
+            if let Some(req) = edit {
+                let resp = run_async(send_request(&loaded.paths.socket_path, &spawn_ctx, &req))?;
                 let _ = unwrap_daemon_ok(resp)?;
             }
             let resp = run_async(send_request(
