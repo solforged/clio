@@ -2,6 +2,7 @@ use crate::model::{
     AudioFormat, Credit, CreditRole, Idiom, Provenance, ProvenanceSource, ReleaseDetail,
     ReleaseRow, TrackDetail, TrackRow, fold_search_text,
 };
+use crate::player::queue::QueueEntry;
 use crate::query::{Clause, FieldKey, FieldValue, Predicate, Query, YearFilter};
 use regex::RegexBuilder;
 use rusqlite::functions::FunctionFlags;
@@ -17,6 +18,7 @@ use thiserror::Error;
 const SCHEMA_V1: &str = include_str!("../migrations/0001_init.sql");
 const SCHEMA_V2: &str = include_str!("../migrations/0002_undo_journal.sql");
 const SCHEMA_V3: &str = include_str!("../migrations/0003_review_queue.sql");
+const SCHEMA_V4: &str = include_str!("../migrations/0004_playback.sql");
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -163,6 +165,28 @@ pub struct ReviewRow {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedPlaybackState {
+    pub queue_json: String,
+    pub cursor: Option<usize>,
+    pub position_ms: u64,
+    pub volume: f64,
+    pub repeat_mode: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListenRecord {
+    pub track_id: Option<i64>,
+    pub rel_path: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub started_at: i64,
+    pub played_ms: u64,
+    pub completed: bool,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -202,6 +226,10 @@ impl Store {
         if version < 3 {
             conn.execute_batch(SCHEMA_V3)?;
             conn.pragma_update(None, "user_version", 3)?;
+        }
+        if version < 4 {
+            conn.execute_batch(SCHEMA_V4)?;
+            conn.pragma_update(None, "user_version", 4)?;
         }
 
         Ok(Self { conn })
@@ -815,6 +843,150 @@ impl Store {
             params![reason, best_score, payload_json, now_secs, id],
         )?;
         Ok(())
+    }
+
+    pub fn save_playback_state(
+        &mut self,
+        state: &PersistedPlaybackState,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO playback_state (id, queue_json, cursor, position_ms, volume, repeat_mode, updated_at)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                queue_json = excluded.queue_json,
+                cursor = excluded.cursor,
+                position_ms = excluded.position_ms,
+                volume = excluded.volume,
+                repeat_mode = excluded.repeat_mode,
+                updated_at = excluded.updated_at",
+            params![
+                state.queue_json,
+                state.cursor.map(|c| c as i64),
+                state.position_ms as i64,
+                state.volume,
+                state.repeat_mode,
+                state.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_playback_state(&self) -> Result<Option<PersistedPlaybackState>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT queue_json, cursor, position_ms, volume, repeat_mode, updated_at
+                 FROM playback_state WHERE id = 1",
+                [],
+                |row| {
+                    let pos: i64 = row.get(2)?;
+                    Ok(PersistedPlaybackState {
+                        queue_json: row.get(0)?,
+                        cursor: row.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as usize),
+                        position_ms: pos.max(0) as u64,
+                        volume: row.get(3)?,
+                        repeat_mode: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn record_listen(&mut self, listen: &ListenRecord) -> Result<i64, StoreError> {
+        self.conn.execute(
+            "INSERT INTO listens (track_id, rel_path, title, artist, album, started_at, played_ms, completed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                listen.track_id,
+                listen.rel_path,
+                listen.title,
+                listen.artist,
+                listen.album,
+                listen.started_at,
+                listen.played_ms as i64,
+                i64::from(listen.completed),
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn recent_listens(&self, limit: usize) -> Result<Vec<ListenRecord>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT track_id, rel_path, title, artist, album, started_at, played_ms, completed
+             FROM listens ORDER BY started_at DESC, id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |row| {
+            let played: i64 = row.get(6)?;
+            let comp: i64 = row.get(7)?;
+            Ok(ListenRecord {
+                track_id: row.get(0)?,
+                rel_path: row.get(1)?,
+                title: row.get(2)?,
+                artist: row.get(3)?,
+                album: row.get(4)?,
+                started_at: row.get(5)?,
+                played_ms: played.max(0) as u64,
+                completed: comp != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn query_queue_entries(
+        &self,
+        query: &Query,
+        opts: &ListOptions,
+    ) -> Result<Vec<QueueEntry>, StoreError> {
+        let now = unix_now_secs();
+        let (where_sql, params) = build_where(query, opts, now)?;
+        let order_sql = track_order_sql(opts.sort, opts.desc);
+        let limit_sql = opts
+            .limit
+            .map(|n| format!(" LIMIT {n}"))
+            .unwrap_or_default();
+
+        let sql = format!(
+            "SELECT t.id, t.release_id, t.work_id, t.rel_path, t.title, t.artist,
+                    t.album_artist, t.album, r.idiom, t.disc_number, t.track_number,
+                    t.length_ms, t.format, r.art_path
+             FROM tracks t
+             JOIN releases r ON r.id = t.release_id
+             LEFT JOIN works w ON w.id = t.work_id
+             {where_sql}
+             ORDER BY {order_sql}{limit_sql}"
+        );
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
+            let idiom_raw: String = row.get(8)?;
+            let length_ms: i64 = row.get(11)?;
+            Ok(QueueEntry {
+                track_id: row.get(0)?,
+                release_id: row.get(1)?,
+                work_id: row.get(2)?,
+                rel_path: row.get(3)?,
+                title: row.get(4)?,
+                artist: row.get(5)?,
+                album_artist: row.get(6)?,
+                album: row.get(7)?,
+                idiom: idiom_raw.parse().unwrap_or(Idiom::Album),
+                disc_number: row.get::<_, Option<i64>>(9)?.map(|v| v as u32),
+                track_number: row.get::<_, Option<i64>>(10)?.map(|v| v as u32),
+                length_ms: length_ms.max(0) as u64,
+                format: row.get(12)?,
+                art_path: row.get(13)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     pub fn load_all_present_releases(&self) -> Result<Vec<ReleaseDetail>, StoreError> {

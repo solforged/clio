@@ -1,5 +1,9 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use clio::config::{ImportMode, LoadedConfig, PathPreset};
+use clio::daemon::{
+    DaemonEvent, DaemonOptions, DaemonRequest, DaemonResponse, PlaybackSnapshot,
+    PlaybackStatusKind, SpawnContext, run_daemon, send_request, subscribe_events, unix_now_ms,
+};
 use clio::import::{
     ImportOptions, ImportReport, ReviewSummary, add_review_mbid_candidate, apply_review_as_is,
     apply_review_candidate, import_paths, list_reviews, load_review_payload, skip_review_item,
@@ -9,6 +13,7 @@ use clio::ops::{
     AttrEdit, AttrScope, OrganizePlan, RetagPlan, apply_attr, apply_organize, apply_retag,
     apply_undo, plan_organize, plan_retag,
 };
+use clio::player::queue::{QueueEntry, RepeatMode};
 use clio::provider::{CachedHttpClient, HttpTransport};
 use clio::query::Query;
 use clio::scan::{ScanOptions, ScanReport, scan_library};
@@ -36,6 +41,10 @@ struct Cli {
     /// Override the configured library root directory.
     #[arg(long, global = true)]
     root: Option<PathBuf>,
+
+    /// Path to the daemon Unix socket (defaults to runtime dir or CLIO_SOCKET).
+    #[arg(long, global = true)]
+    socket: Option<PathBuf>,
 
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
@@ -341,25 +350,71 @@ enum Command {
     Import(Box<ImportArgs>),
     /// Inspect and resolve queued uncertain matches.
     Review(ReviewArgs),
-    /// Play tracks matching a query (Slice 4).
-    Play { terms: Vec<String> },
-    /// Toggle pause on active playback (Slice 4).
+    /// Play tracks matching a query (or resume paused playback when empty).
+    Play {
+        /// Append matched tracks to the end of the queue.
+        #[arg(long)]
+        append: bool,
+        /// Insert matched tracks immediately after the current track.
+        #[arg(long, conflicts_with = "append")]
+        next: bool,
+        /// Shuffle matched tracks while keeping classical works intact.
+        #[arg(long)]
+        shuffle: bool,
+        /// Jump to a 1-based index in the current queue.
+        #[arg(long)]
+        index: Option<usize>,
+        /// Query terms (empty resumes paused playback).
+        #[arg(allow_hyphen_values = true)]
+        terms: Vec<String>,
+    },
+    /// Toggle play/pause on active playback (or resume saved queue).
     Pause,
-    /// Advance to the next item in the queue (Slice 4).
+    /// Stop playback and checkpoint the queue.
+    Stop,
+    /// Advance to the next item in the queue.
     Next,
-    /// Return to the previous item in the queue (Slice 4).
+    /// Restart current track (>3s in) or step to the previous item.
     Prev,
-    /// Show current playback and daemon status (Slice 4).
+    /// Seek to a position (`30`, `1:30`) or relative offset (`+10`, `-10`).
+    Seek {
+        #[arg(allow_hyphen_values = true)]
+        target: String,
+    },
+    /// Read or set playback volume (`0`..=`100`).
+    Volume { percent: Option<f64> },
+    /// Show current playback and daemon status.
     Status,
-    /// Inspect or modify the active playback queue (Slice 4).
-    Queue,
-    /// Stream newline-delimited JSON playback and job events (Slice 4).
+    /// Inspect or modify the active playback queue.
+    Queue {
+        /// Clear the queue and stop playback.
+        #[arg(long)]
+        clear: bool,
+        /// Shuffle the remaining queue while keeping classical works intact.
+        #[arg(long)]
+        shuffle: bool,
+        /// Set repeat mode (`off`, `all`, or `one`).
+        #[arg(long)]
+        repeat: Option<String>,
+    },
+    /// Stream live playback and queue events (newline-delimited JSON with `--jsonl`).
     Events {
+        /// Emit one JSON object per line (used by Tern and scripts).
         #[arg(long)]
         jsonl: bool,
     },
-    /// Run the local playback and IPC daemon (Slice 4).
-    Daemon,
+    /// Run or stop the local playback and IPC daemon.
+    Daemon {
+        /// Ask an already-running daemon to shut down cleanly.
+        #[arg(long)]
+        stop: bool,
+        /// Disable Linux MPRIS2 D-Bus registration.
+        #[arg(long)]
+        no_mpris: bool,
+        /// Use silent in-memory backend instead of `mpv` (for headless testing).
+        #[arg(long)]
+        null_backend: bool,
+    },
     /// Open the fullscreen interactive TSP player surface (Slice 5).
     Player,
 }
@@ -378,9 +433,20 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> Result<(), String> {
     let mut loaded =
         LoadedConfig::load(cli.config.as_deref(), cli.db.as_deref()).map_err(|e| e.to_string())?;
-    if let Some(root) = cli.root {
-        loaded.config.library.root = root;
+    if let Some(root) = &cli.root {
+        loaded.config.library.root = root.clone();
     }
+    if let Some(sock) = &cli.socket {
+        loaded.paths.socket_path = sock.clone();
+    }
+    let spawn_ctx = SpawnContext {
+        config: cli.config.clone(),
+        db: cli.db.clone(),
+        root: cli.root.clone(),
+        socket: Some(loaded.paths.socket_path.clone()),
+        null_backend: std::env::var_os("CLIO_NULL_BACKEND").is_some(),
+        no_mpris: std::env::var_os("CLIO_NO_MPRIS").is_some(),
+    };
 
     match cli.command {
         Command::Config => {
@@ -907,15 +973,214 @@ fn run(cli: Cli) -> Result<(), String> {
                 &extra_attrs,
             )
         }
-        Command::Play { .. }
-        | Command::Pause
-        | Command::Next
-        | Command::Prev
-        | Command::Status
-        | Command::Queue
-        | Command::Events { .. }
-        | Command::Daemon
-        | Command::Player => {
+        Command::Daemon {
+            stop,
+            no_mpris,
+            null_backend,
+        } => {
+            if stop {
+                let resp = run_async(send_request(
+                    &loaded.paths.socket_path,
+                    &spawn_ctx,
+                    &DaemonRequest::Shutdown,
+                ))?;
+                let snap = unwrap_daemon_ok(resp)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("Daemon stopped.");
+                }
+                return Ok(());
+            }
+            let opts = DaemonOptions {
+                enable_mpris: !no_mpris,
+                null_backend,
+            };
+            run_async(run_daemon(loaded.config, loaded.paths, opts))
+        }
+        Command::Play {
+            append,
+            next,
+            shuffle,
+            index,
+            terms,
+        } => {
+            let req = if let Some(idx) = index {
+                if idx == 0 {
+                    return Err("queue index is 1-based (must be >= 1)".to_string());
+                }
+                DaemonRequest::PlayIndex { index: idx - 1 }
+            } else {
+                DaemonRequest::PlayQuery {
+                    query: terms.join(" "),
+                    append,
+                    next,
+                    shuffle,
+                }
+            };
+            let resp = run_async(send_request(&loaded.paths.socket_path, &spawn_ctx, &req))?;
+            let (snap, _) = unwrap_daemon_ok(resp)?;
+            output_snapshot(&snap, cli.json)
+        }
+        Command::Pause => {
+            let resp = run_async(send_request(
+                &loaded.paths.socket_path,
+                &spawn_ctx,
+                &DaemonRequest::Pause,
+            ))?;
+            let (snap, _) = unwrap_daemon_ok(resp)?;
+            output_snapshot(&snap, cli.json)
+        }
+        Command::Stop => {
+            let resp = run_async(send_request(
+                &loaded.paths.socket_path,
+                &spawn_ctx,
+                &DaemonRequest::Stop,
+            ))?;
+            let (snap, _) = unwrap_daemon_ok(resp)?;
+            output_snapshot(&snap, cli.json)
+        }
+        Command::Next => {
+            let resp = run_async(send_request(
+                &loaded.paths.socket_path,
+                &spawn_ctx,
+                &DaemonRequest::Next,
+            ))?;
+            let (snap, _) = unwrap_daemon_ok(resp)?;
+            output_snapshot(&snap, cli.json)
+        }
+        Command::Prev => {
+            let resp = run_async(send_request(
+                &loaded.paths.socket_path,
+                &spawn_ctx,
+                &DaemonRequest::Prev,
+            ))?;
+            let (snap, _) = unwrap_daemon_ok(resp)?;
+            output_snapshot(&snap, cli.json)
+        }
+        Command::Seek { target } => {
+            let req = parse_seek_arg(&target)?;
+            let resp = run_async(send_request(&loaded.paths.socket_path, &spawn_ctx, &req))?;
+            let (snap, _) = unwrap_daemon_ok(resp)?;
+            output_snapshot(&snap, cli.json)
+        }
+        Command::Volume { percent } => {
+            let req = match percent {
+                Some(p) => DaemonRequest::SetVolume {
+                    volume: (p / 100.0).clamp(0.0, 1.0),
+                },
+                None => DaemonRequest::Status,
+            };
+            let resp = run_async(send_request(&loaded.paths.socket_path, &spawn_ctx, &req))?;
+            let (snap, _) = unwrap_daemon_ok(resp)?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("Volume: {:.0}%", snap.volume * 100.0);
+            }
+            Ok(())
+        }
+        Command::Status => {
+            let resp = run_async(send_request(
+                &loaded.paths.socket_path,
+                &spawn_ctx,
+                &DaemonRequest::Status,
+            ))?;
+            let (snap, _) = unwrap_daemon_ok(resp)?;
+            output_snapshot(&snap, cli.json)
+        }
+        Command::Queue {
+            clear,
+            shuffle,
+            repeat,
+        } => {
+            if clear {
+                let resp = run_async(send_request(
+                    &loaded.paths.socket_path,
+                    &spawn_ctx,
+                    &DaemonRequest::ClearQueue,
+                ))?;
+                let (snap, _) = unwrap_daemon_ok(resp)?;
+                return output_snapshot(&snap, cli.json);
+            }
+            if let Some(mode_str) = repeat {
+                let mode: RepeatMode = mode_str.parse()?;
+                let resp = run_async(send_request(
+                    &loaded.paths.socket_path,
+                    &spawn_ctx,
+                    &DaemonRequest::SetRepeat { mode },
+                ))?;
+                let _ = unwrap_daemon_ok(resp)?;
+            }
+            if shuffle {
+                let resp = run_async(send_request(
+                    &loaded.paths.socket_path,
+                    &spawn_ctx,
+                    &DaemonRequest::Shuffle,
+                ))?;
+                let _ = unwrap_daemon_ok(resp)?;
+            }
+            let resp = run_async(send_request(
+                &loaded.paths.socket_path,
+                &spawn_ctx,
+                &DaemonRequest::QueueList,
+            ))?;
+            let (snap, queue) = unwrap_daemon_ok(resp)?;
+            let entries = queue.unwrap_or_default();
+            if cli.json {
+                let payload = serde_json::json!({
+                    "snapshot": snap,
+                    "queue": entries,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                print_queue(&snap, &entries);
+            }
+            Ok(())
+        }
+        Command::Events { jsonl } => {
+            let as_json = jsonl || cli.json;
+            let res = run_async(subscribe_events(
+                &loaded.paths.socket_path,
+                &spawn_ctx,
+                |ev| {
+                    let mut stdout = io::stdout().lock();
+                    if as_json {
+                        let line = serde_json::to_string(&ev)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                        writeln!(stdout, "{line}")?;
+                    } else {
+                        match ev {
+                            DaemonEvent::State { snapshot } => {
+                                writeln!(stdout, "{}", format_snapshot_line(&snapshot))?;
+                            }
+                            DaemonEvent::QueueChanged { len, cursor } => {
+                                writeln!(stdout, "queue: {len} track(s), cursor={cursor:?}")?;
+                            }
+                            DaemonEvent::Error { message } => {
+                                writeln!(stdout, "error: {message}")?;
+                            }
+                        }
+                    }
+                    stdout.flush()
+                },
+            ));
+            match res {
+                Ok(()) => Ok(()),
+                Err(msg) if msg.contains("Broken pipe") => Ok(()),
+                Err(msg) => Err(msg),
+            }
+        }
+        Command::Player => {
             Err("not implemented yet — see docs/design.md for the slice plan".to_string())
         }
     }
@@ -1562,4 +1827,134 @@ fn run_interactive_review(
         }
     }
     Ok(())
+}
+
+fn run_async<F, T, E>(fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("failed to start async runtime: {e}"))?;
+    rt.block_on(fut).map_err(|e| e.to_string())
+}
+
+fn unwrap_daemon_ok(
+    resp: DaemonResponse,
+) -> Result<(PlaybackSnapshot, Option<Vec<QueueEntry>>), String> {
+    match resp {
+        DaemonResponse::Ok { snapshot, queue } => Ok((*snapshot, queue)),
+        DaemonResponse::Err { message } => Err(message),
+    }
+}
+
+fn parse_seek_arg(raw: &str) -> Result<DaemonRequest, String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('+') {
+        let ms = parse_time_ms(rest)?;
+        return Ok(DaemonRequest::SeekRelative {
+            delta_ms: ms as i64,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix('-') {
+        let ms = parse_time_ms(rest)?;
+        return Ok(DaemonRequest::SeekRelative {
+            delta_ms: -(ms as i64),
+        });
+    }
+    let ms = parse_time_ms(trimmed)?;
+    Ok(DaemonRequest::Seek { position_ms: ms })
+}
+
+fn parse_time_ms(raw: &str) -> Result<u64, String> {
+    if let Some((m, s)) = raw.split_once(':') {
+        let mins: u64 = m
+            .parse()
+            .map_err(|_| format!("invalid seek position `{raw}`"))?;
+        let secs: f64 = s
+            .parse()
+            .map_err(|_| format!("invalid seek position `{raw}`"))?;
+        if secs < 0.0 || secs >= 60.0 {
+            return Err(format!("invalid seek seconds in `{raw}`"));
+        }
+        return Ok(mins * 60_000 + (secs * 1000.0).round() as u64);
+    }
+    let secs: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid seek position `{raw}` (use seconds or mm:ss)"))?;
+    if secs < 0.0 {
+        return Err(format!("negative seek value `{raw}`"));
+    }
+    Ok((secs * 1000.0).round() as u64)
+}
+
+fn output_snapshot(snap: &PlaybackSnapshot, as_json: bool) -> Result<(), String> {
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(snap).map_err(|e| e.to_string())?
+        );
+    } else {
+        println!("{}", format_snapshot_line(snap));
+    }
+    Ok(())
+}
+
+fn format_snapshot_line(snap: &PlaybackSnapshot) -> String {
+    let glyph = match snap.state {
+        PlaybackStatusKind::Playing => "▶",
+        PlaybackStatusKind::Paused => "⏸",
+        PlaybackStatusKind::Stopped => "■",
+    };
+    let Some(track) = &snap.current else {
+        return format!("{glyph} Stopped · queue empty");
+    };
+    let pos_ms = snap.extrapolated_position_ms(unix_now_ms());
+    let cur_idx = snap.cursor.map(|i| i + 1).unwrap_or(0);
+    format!(
+        "{glyph} {} — {}  [{}]  {} / {}  vol {:.0}%  queue {}/{}  repeat {}",
+        track.artist,
+        track.title,
+        track.album,
+        format_duration(pos_ms),
+        format_duration(track.length_ms),
+        snap.volume * 100.0,
+        cur_idx,
+        snap.queue_len,
+        snap.repeat,
+    )
+}
+
+fn print_queue(snap: &PlaybackSnapshot, entries: &[QueueEntry]) {
+    if entries.is_empty() {
+        println!("Queue is empty.");
+        return;
+    }
+    println!(
+        "Queue ({} track(s), repeat {}, volume {:.0}%):",
+        entries.len(),
+        snap.repeat,
+        snap.volume * 100.0
+    );
+    for (idx, entry) in entries.iter().enumerate() {
+        let marker = if snap.cursor == Some(idx) {
+            match snap.state {
+                PlaybackStatusKind::Playing => "▶",
+                PlaybackStatusKind::Paused => "⏸",
+                PlaybackStatusKind::Stopped => "·",
+            }
+        } else {
+            " "
+        };
+        println!(
+            "  {marker} {:>3}. {} — {}  [{}]  {}",
+            idx + 1,
+            entry.artist,
+            entry.title,
+            entry.album,
+            format_duration(entry.length_ms)
+        );
+    }
 }

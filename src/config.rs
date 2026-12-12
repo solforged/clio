@@ -251,11 +251,14 @@ impl AppPaths {
                 .unwrap_or_else(|| dirs.data_local_dir().join("library.db")),
         };
         let cache_dir = dirs.cache_dir().to_path_buf();
-        let socket_path = dirs
-            .runtime_dir()
-            .or_else(|| dirs.state_dir())
-            .unwrap_or_else(|| dirs.data_local_dir())
-            .join("clio.sock");
+        let socket_path = std::env::var_os("CLIO_SOCKET")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                dirs.runtime_dir()
+                    .or_else(|| dirs.state_dir())
+                    .unwrap_or_else(|| dirs.data_local_dir())
+                    .join("clio.sock")
+            });
         Ok(Self {
             config_file,
             database_file,
