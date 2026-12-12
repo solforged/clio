@@ -10,10 +10,16 @@ See [docs/design.md](docs/design.md) for the full architecture, domain model, pa
 
 Running `clio ls`, `clio show`, `clio review`, or `clio player` inside [Tern](https://stencil.so) renders native Tern Surface Protocol (TSP) tables, detail cards, and interactive surfaces (and falls back cleanly to plain text everywhere else, or when `TERN_TSP=0`).
 
-To enable the `clio/now-playing` chrome widget, `clio.player` host block, and command palette launchers (`Clio: Pick Release & Play…`, `Clio: Play / Pause`, etc.), link the bundled plugin:
+To build and install the release `clio` binary (`~/.local/bin/clio`) and link/reload the bundled Tern plugin in one step:
 
 ```sh
-tern plugin link ./tern
+mise run install
+```
+
+Or link the plugin on its own (`clio/now-playing` chrome widget, `clio.player` host block, and palette commands like `Clio: Pick Release & Play…`):
+
+```sh
+mise run tern:link
 ```
 
 ## Development

@@ -29,7 +29,7 @@ type PlaybackSnapshot = {
 	position_ms: number,
 	anchor_unix_ms: number,
 	volume: number,
-	repeat: string,
+	["repeat"]: string,
 	backend: string,
 }
 
@@ -326,7 +326,7 @@ tern.chrome.widget("now-playing", {
 			{
 				id = "queue",
 				label = "Queue",
-				text = `{curIdx}/{snap.queue_len} · repeat {snap.repeat} · vol {volPct}%`,
+				text = `{curIdx}/{snap.queue_len} · repeat {snap["repeat"]} · vol {volPct}%`,
 				actions = {
 					{ id = "shuffle", label = "Shuffle" },
 					{ id = "stop", label = "Stop" },
@@ -575,7 +575,7 @@ local function buildStats(): Node
 		local volPct = math.floor((snap.volume or 1) * 100 + 0.5)
 		volVal = `{volPct}%`
 		volSub = `Backend: {snap.backend or "mpv"}`
-		queueSub = `Repeat: {snap.repeat or "off"}`
+		queueSub = `Repeat: {snap["repeat"] or "off"}`
 		if snap.queue_len > 0 then
 			local curIdx = if snap.cursor ~= nil then snap.cursor + 1 else 0
 			queueVal = `{curIdx} / {snap.queue_len}`
@@ -722,7 +722,7 @@ end
 local function buildDock(state: PlayerState): Node
 	local snap = snapshot
 	local isPlaying = snap ~= nil and snap.state == "playing"
-	local repeatMode = if snap then snap.repeat else "off"
+	local repeatMode = if snap then snap["repeat"] else "off"
 	local progLabel = "Stopped · nothing queued"
 	if snap and snap.current then
 		progLabel = `{formatDuration(extrapolatedPosMs())} / {formatDuration(snap.current.length_ms)} · {snap.current.artist} — {snap.current.title}`
@@ -924,7 +924,7 @@ local playerBlock: BlockDef<PlayerState> = {
 			runClio({ "queue", "--shuffle" }, nil)
 			return true
 		elseif key.name == "r" then
-			local cur = if snapshot then snapshot.repeat else "off"
+			local cur = if snapshot then snapshot["repeat"] else "off"
 			runClio({ "queue", "--repeat", nextRepeatMode(cur) }, nil)
 			return true
 		elseif key.name == "-" then
@@ -995,7 +995,7 @@ local playerBlock: BlockDef<PlayerState> = {
 			elseif ev.act == "shuffle" then
 				runClio({ "queue", "--shuffle" }, nil)
 			elseif ev.act == "repeat" then
-				local cur = if snapshot then snapshot.repeat else "off"
+				local cur = if snapshot then snapshot["repeat"] else "off"
 				runClio({ "queue", "--repeat", nextRepeatMode(cur) }, nil)
 			elseif ev.act == "vol_down" then
 				local cur = if snapshot then snapshot.volume else 1.0

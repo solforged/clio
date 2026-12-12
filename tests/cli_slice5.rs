@@ -229,4 +229,16 @@ fn tern_plugin_manifest_and_entries_are_valid() {
 
     let blocks = manifest["blocks"].as_array().expect("blocks declared");
     assert!(blocks.iter().any(|b| b["id"].as_str() == Some("player")));
+
+    // Guard against Lua/Luau reserved keywords used as unquoted field names or dot-properties.
+    let kw_re = regex::Regex::new(
+        r"(?m)(?:\.(?:and|break|do|else|elseif|end|false|for|function|if|in|local|nil|not|or|repeat|return|then|true|until|while)\b|^\s*(?:and|break|do|else|elseif|end|false|for|function|if|in|local|nil|not|or|repeat|return|then|true|until|while)\s*:)",
+    )
+    .unwrap();
+    for (name, src) in [(host, &host_src), (window, &window_src)] {
+        assert!(
+            !kw_re.is_match(src),
+            "{name} uses a reserved Luau keyword as an unquoted field or dot-property"
+        );
+    }
 }

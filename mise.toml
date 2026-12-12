@@ -16,3 +16,45 @@ run = "cargo clippy --all-targets -- -D warnings"
 [tasks.test]
 description = "Run cargo test"
 run = "cargo test"
+
+[tasks.build]
+description = "Build the release clio binary"
+run = "cargo build --release --locked"
+
+[tasks."tern:link"]
+description = "Link and verify the bundled Tern plugin"
+run = """
+set -euo pipefail
+tern plugin link "{{config_root}}/tern"
+if ! out=$(tern plugin reload clio 2>&1); then
+  if printf '%s' "$out" | grep -q "no daemon running"; then
+    echo "Linked {{config_root}}/tern (no Tern daemon running; reload when Tern starts)"
+  else
+    printf '%s\n' "$out" >&2
+    exit 1
+  fi
+fi
+"""
+
+[tasks.install]
+description = "Build release clio, install to ~/.local/bin/clio, and link/reload the Tern plugin"
+depends = ["build"]
+run = """
+set -euo pipefail
+bin_dir="${HOME}/.local/bin"
+mkdir -p "$bin_dir"
+src="${CARGO_TARGET_DIR:-target}/release/clio"
+
+if [ -x "$bin_dir/clio" ]; then
+  "$bin_dir/clio" daemon --stop >/dev/null 2>&1 || true
+fi
+
+tmp="$bin_dir/.clio.tmp.$$"
+install -m 755 "$src" "$tmp"
+mv -f "$tmp" "$bin_dir/clio"
+echo "Installed $bin_dir/clio"
+
+if command -v tern >/dev/null 2>&1; then
+  mise run tern:link
+fi
+"""
