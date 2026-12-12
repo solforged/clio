@@ -45,6 +45,8 @@ local LAST_QUERY_KEY = "last_query"
 local QUICK_MS = 8000
 local LIST_MS = 30000
 local TRACK_PICK_CAP = 1000
+local SEARCH_CAP = 50
+local UPCOMING_TRACKS = 10
 local VOLUME_STEP_PCT = 5
 
 local function trim(text: string): string
@@ -525,3 +527,228 @@ tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
 	end
 	return { handled = true }
 end)
+
+-- Carly tools. `tern.carly` exists on desktop windows only; the phone gets the commands.
+local function trackBrief(entry: any): { [string]: any }
+	return {
+		title = entry.title,
+		artist = entry.artist,
+		album = entry.album,
+		length_s = math.floor(entry.length_ms / 1000),
+	}
+end
+
+-- A snapshot as Carly reads it. The position is to the second: the wall clock here is.
+local function snapshotBrief(snap: any): { [string]: any }
+	local position = snap.position_ms
+	if snap.state == "playing" then
+		position += math.max(0, os.time() * 1000 - snap.anchor_unix_ms)
+	end
+	local current = snap.current
+	if current ~= nil and current.length_ms > 0 then
+		position = math.min(position, current.length_ms)
+	end
+	return {
+		state = snap.state,
+		track = if current ~= nil then trackBrief(current) else nil,
+		position_s = math.floor(position / 1000),
+		volume_pct = math.floor(snap.volume * 100 + 0.5),
+		repeat_mode = snap["repeat"],
+		queue_position = if snap.cursor ~= nil then snap.cursor + 1 else 0,
+		queue_len = snap.queue_len,
+	}
+end
+
+local TRACK_FIELDS = "title: string, artist: string, album: string, length_s: number"
+local BRIEF_FIELDS = 'state: "playing" | "paused" | "stopped", track: {'
+	.. TRACK_FIELDS
+	.. '}?, position_s: number, volume_pct: number, repeat_mode: "off" | "all" | "one", queue_position: number, queue_len: number'
+local BRIEF_SIG = "{" .. BRIEF_FIELDS .. "}"
+
+if tern.carly then
+	-- Answers `call` from a run of `clio ... --json` that prints a snapshot.
+	local function replyWithState(call: ExportCall, run: Run)
+		local snap = if run.ok then snapshotOf(run.out) else nil
+		if not run.ok then
+			call:fail(run.err)
+		elseif snap == nil then
+			call:fail("unreadable answer from clio")
+		else
+			call:reply(snapshotBrief(snap))
+		end
+	end
+
+	-- Fails `call` when `clio` here is not the user's Clio; true when the export may go on.
+	local function clioHere(cx: WindowCx, call: ExportCall): boolean
+		local why = unavailableReason(cx)
+		if why ~= nil then
+			call:fail(why)
+		end
+		return why == nil
+	end
+
+	tern.carly.export("search", {
+		sig = '(query: string, kind: "releases" | "tracks") -> {{id: number, title: string, artist: string, year: number?, idiom: string, tracks: number, length: string}} | {{id: number, release_id: number, title: string, artist: string, album: string, year: number?, length: string, format: string}}',
+		doc = "Search the local Clio music library with Clio's query syntax: bare words match any field, field:value filters (composer:bach year:1990s idiom:score), a leading - negates, an empty query lists the library. kind \"releases\" returns albums, \"tracks\" returns songs. At most "
+			.. SEARCH_CAP
+			.. " rows, in library order.",
+	}, function(query: any, kind: any, cx: WindowCx, call: ExportCall)
+		if not clioHere(cx, call) then
+			return
+		end
+		if type(query) ~= "string" or (kind ~= "releases" and kind ~= "tracks") then
+			call:fail('Pass a query string and kind "releases" or "tracks".')
+			return
+		end
+		local args = { "ls", "--limit", tostring(SEARCH_CAP), "--json" }
+		if kind == "releases" then
+			table.insert(args, "--albums")
+		end
+		local text = trim(query)
+		if text ~= "" then
+			table.insert(args, "--")
+			table.insert(args, text)
+		end
+		clio(args, LIST_MS, function(run)
+			local rows = if run.ok then decodeRows(run.out) else nil
+			if not run.ok then
+				call:fail(run.err)
+				return
+			elseif rows == nil then
+				call:fail("unreadable answer from clio")
+				return
+			end
+			local brief = {}
+			for _, row in rows do
+				if kind == "releases" then
+					table.insert(brief, {
+						id = row.id,
+						title = row.title,
+						artist = row.album_artist,
+						year = row.year,
+						idiom = row.idiom,
+						tracks = row.track_count,
+						length = formatDuration(row.total_length_ms),
+					})
+				else
+					table.insert(brief, {
+						id = row.id,
+						release_id = row.release_id,
+						title = row.title,
+						artist = row.artist,
+						album = row.album,
+						year = row.year,
+						length = formatDuration(row.length_ms),
+						format = row.format,
+					})
+				end
+			end
+			call:reply(brief)
+		end)
+		return call:wait(LIST_MS + 2000)
+	end)
+
+	tern.carly.export("now_playing", {
+		sig = "() -> {" .. BRIEF_FIELDS .. ", next: {{" .. TRACK_FIELDS .. "}}}",
+		doc = "What Clio is playing: state, current track, position (to the second), volume, repeat mode, queue position and length, and the next "
+			.. UPCOMING_TRACKS
+			.. " queued tracks.",
+	}, function(cx: WindowCx, call: ExportCall)
+		if not clioHere(cx, call) then
+			return
+		end
+		clio({ "queue", "--json" }, QUICK_MS, function(run)
+			local payload = if run.ok then decodeJson(run.out) else nil
+			if not run.ok then
+				call:fail(run.err)
+			elseif payload == nil or type(payload.snapshot) ~= "table" then
+				call:fail("unreadable answer from clio")
+			else
+				local brief = snapshotBrief(payload.snapshot)
+				local upcoming = {}
+				local queue = if type(payload.queue) == "table" then payload.queue else {}
+				local first = if payload.snapshot.cursor ~= nil then payload.snapshot.cursor + 2 else 1
+				for i = first, math.min(#queue, first + UPCOMING_TRACKS - 1) do
+					table.insert(upcoming, trackBrief(queue[i]))
+				end
+				brief.next = upcoming
+				call:reply(brief)
+			end
+		end)
+		return call:wait(QUICK_MS + 2000)
+	end)
+
+	tern.carly.export("play", {
+		sig = '(query: string, mode: "now" | "next" | "append" | "shuffle") -> ' .. BRIEF_SIG,
+		doc = "Queue the library tracks matching a Clio query. now replaces the queue and starts it; shuffle does the same in shuffled order (classical works stay in order); next inserts after the current track; append adds to the end. Fails when nothing matches. Use search() to find titles and artists for the query.",
+	}, function(query: any, mode: any, cx: WindowCx, call: ExportCall)
+		if not clioHere(cx, call) then
+			return
+		end
+		local text = if type(query) == "string" then trim(query) else ""
+		if text == "" or (mode ~= "now" and mode ~= "next" and mode ~= "append" and mode ~= "shuffle") then
+			call:fail('Pass a nonempty query and mode "now", "next", "append" or "shuffle".')
+			return
+		end
+		local args = { "play", "--json" }
+		if mode == "next" then
+			table.insert(args, "--next")
+		elseif mode == "append" then
+			table.insert(args, "--append")
+		elseif mode == "shuffle" then
+			table.insert(args, "--shuffle")
+		end
+		table.insert(args, "--")
+		table.insert(args, text)
+		clio(args, QUICK_MS, function(run)
+			replyWithState(call, run)
+		end)
+		return call:wait(QUICK_MS + 2000)
+	end)
+
+	tern.carly.export("control", {
+		sig = '(action: "toggle" | "next" | "prev" | "stop" | "shuffle" | "repeat") -> ' .. BRIEF_SIG,
+		doc = "Control playback and return the state afterwards. toggle pauses or resumes; next and prev skip (prev restarts a track more than 3 seconds in); stop stops and keeps the queue; shuffle reorders the rest of the queue; repeat cycles off, all, one.",
+	}, function(action: any, cx: WindowCx, call: ExportCall)
+		if not clioHere(cx, call) then
+			return
+		end
+		local simple: { [string]: { string } } = {
+			toggle = { "pause", "--json" },
+			next = { "next", "--json" },
+			prev = { "prev", "--json" },
+			stop = { "stop", "--json" },
+			shuffle = { "queue", "--shuffle", "--json" },
+		}
+		if action == "repeat" then
+			readThen({ "status", "--json" }, cycleRepeatArgs, function(run)
+				replyWithState(call, run)
+			end)
+		elseif type(action) == "string" and simple[action] ~= nil then
+			clio(simple[action], QUICK_MS, function(run)
+				replyWithState(call, run)
+			end)
+		else
+			call:fail('Pass action "toggle", "next", "prev", "stop", "shuffle" or "repeat".')
+			return
+		end
+		return call:wait(2 * QUICK_MS + 2000)
+	end)
+
+	tern.carly.export("volume", {
+		sig = "(percent: number) -> " .. BRIEF_SIG,
+		doc = "Set the playback volume to a percentage from 0 to 100.",
+	}, function(percent: any, cx: WindowCx, call: ExportCall)
+		if not clioHere(cx, call) then
+			return
+		end
+		if type(percent) ~= "number" or percent ~= percent or percent < 0 or percent > 100 then
+			call:fail("Pass a volume from 0 to 100.")
+			return
+		end
+		clio({ "volume", tostring(math.floor(percent + 0.5)), "--json" }, QUICK_MS, function(run)
+			replyWithState(call, run)
+		end)
+		return call:wait(QUICK_MS + 2000)
+	end)
+end
