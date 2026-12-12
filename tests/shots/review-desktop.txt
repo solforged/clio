@@ -1,11 +1,35 @@
-# clio review at desktop width: an item with two candidate editions, then one with a
-# single candidate whose tags differ.
+# clio review at desktop width: the first item's candidates with their pairing, the destination
+# and tag-change views, the key sheet, the as-is choice, an import with its Undo toast (and the
+# busy frame before it), the undo, and the next item with a single candidate.
 size 1280 800
 appearance dark
 ready
 run "@CLIO@ review"
-await "Recomposed"
+await "Artists/M/"
 shot review-candidates
+key Tab
+shot review-destination
+key Tab
+shot review-tags
+type "?"
+await "Keyboard shortcuts"
+shot review-keys
+key Escape
+key Down
+key Down
+await "Files"
+shot review-asis
+key Up
+key Up
+key Enter
+sleep 800
+shot review-busy
+await "Imported Recomposed"
+shot review-imported
+type "z"
+await "Import undone"
+shot review-undone
 type "n"
 await "Rainbows"
+await "Artists/R/"
 shot review-diff

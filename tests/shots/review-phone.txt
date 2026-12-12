@@ -1,7 +1,20 @@
-# clio review at phone width (390 px).
+# clio review at phone width (390 px): the stacked layout without keycaps or legend, the
+# attribute prompt, the pairing table scrolled into view, and the tag changes as one column.
 size 390 844 3
 appearance dark
 ready
 run "@CLIO@ review"
-await "Recomposed"
+await "Artists/M/"
 shot review-phone
+type "s"
+await "Set a release attribute"
+shot review-phone-prompt
+key Escape
+move 195 700
+wheel 0 700
+sleep 400
+shot review-phone-pairing
+key Tab
+key Tab
+sleep 400
+shot review-phone-tags

@@ -971,11 +971,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
 
-            let pending = list_reviews(&store, false).map_err(|e| e.to_string())?;
-            if pending.is_empty() {
-                println!("Review queue is empty.");
-                return Ok(());
-            }
             if run_tsp_review(
                 &mut store,
                 &loaded.config,
@@ -984,7 +979,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 &loaded.paths.socket_path,
                 &spawn_ctx,
                 &extra_attrs,
-                &pending,
             )? {
                 return Ok(());
             }
@@ -1526,7 +1520,9 @@ fn run_interactive_review(
     cache_dir: &std::path::Path,
     base_attrs: &[(String, String)],
 ) -> Result<(), String> {
-    let pending = list_reviews(store, false).map_err(|e| e.to_string())?;
+    let pending = store
+        .list_review_items(Some("pending"))
+        .map_err(|e| e.to_string())?;
     if pending.is_empty() {
         println!("Review queue is empty.");
         return Ok(());
@@ -1537,7 +1533,14 @@ fn run_interactive_review(
     for item in pending {
         let mut session_attrs = base_attrs.to_vec();
         loop {
-            let (row, payload) = load_review_payload(store, item.id).map_err(|e| e.to_string())?;
+            // One item that won't load is reported and left pending; the rest still get reviewed.
+            let (row, payload) = match load_review_payload(store, item.id) {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    eprintln!("Skipping review #{}: {e}", item.id);
+                    break;
+                }
+            };
             println!();
             println!(
                 "=== Review #{} [{}] {} ({} track(s)) ===",
