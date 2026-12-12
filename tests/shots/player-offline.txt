@@ -1,0 +1,15 @@
+# clio player while its daemon goes away: the Offline badge and the Retry card, then recovery.
+size 1280 800
+appearance dark
+ready
+run "@CLIO@ play album:goldberg"
+run "@CLIO@ player"
+await "Releases"
+split down
+run "@CLIO@ daemon --stop"
+focus up
+await "Offline"
+shot player-offline
+key Shift+R
+await "Paused"
+shot player-recovered

@@ -1234,9 +1234,29 @@ pub async fn send_request(
 pub async fn subscribe_events(
     socket_path: &Path,
     spawn_ctx: &SpawnContext,
-    mut on_event: impl FnMut(DaemonEvent) -> Result<(), std::io::Error>,
+    on_event: impl FnMut(DaemonEvent) -> Result<(), std::io::Error>,
 ) -> Result<(), DaemonError> {
     let stream = connect_or_spawn(socket_path, spawn_ctx).await?;
+    stream_events(stream, on_event).await
+}
+
+/// Like [`subscribe_events`] for a daemon that is already running: it fails at once instead of
+/// starting one, so a long-lived client can keep retrying without resurrecting a daemon that was
+/// stopped on purpose.
+pub async fn subscribe_events_attached(
+    socket_path: &Path,
+    on_event: impl FnMut(DaemonEvent) -> Result<(), std::io::Error>,
+) -> Result<(), DaemonError> {
+    let stream = UnixStream::connect(socket_path)
+        .await
+        .map_err(|e| DaemonError::Connect(socket_path.to_path_buf(), e.to_string()))?;
+    stream_events(stream, on_event).await
+}
+
+async fn stream_events(
+    stream: UnixStream,
+    mut on_event: impl FnMut(DaemonEvent) -> Result<(), std::io::Error>,
+) -> Result<(), DaemonError> {
     let (read_half, mut write_half) = stream.into_split();
     write_json_line(&mut write_half, &DaemonRequest::Subscribe).await?;
 
