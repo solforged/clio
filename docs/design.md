@@ -132,6 +132,7 @@ Clio adopts a **Meret-aligned typed query syntax**, shared across `clio ls`, `cl
 - **Pluggable `AudioBackend` trait:** v1 ships `MpvBackend`, launching a managed `mpv --no-video --idle=yes --gapless-audio=yes --input-ipc-server=...` subprocess and driving it over mpv's JSON IPC socket.
 - **Queue & playback semantics:**
   - Work-aware queueing and shuffle (never splits movements of a multi-part classical work or shuffles inside an ordered album when playing by release/work).
+  - Queue entries can be removed and moved (`clio queue --remove N`, `clio queue --move FROM --to TO`, 1-based). The cursor keeps naming the same entry, and removing the playing entry plays the one after it.
   - Persists active queue, cursor, and playback position to SQLite on state changes and clean shutdown for instant resume.
   - Records a lightweight local `listen` row (track, started_at, played_ms) for history and future scrobbling.
 - **OS integration:** MPRIS2 D-Bus service on Linux (`amarna` media keys, Hyprland/Omarchy status) and native media-key bridge on macOS.
@@ -143,7 +144,7 @@ Clio adopts a **Meret-aligned typed query syntax**, shared across `clio ls`, `cl
 - `clio` detects Tern automatically through the `tern-sdk` handshake (respecting `TERN_TSP=0` and non-TTY piping).
 - `clio review`: interactive diff card with match candidates, confidence badge, tag changes table, destination preview, and action buttons (`Apply`, `Next Candidate`, `Preview Audio`, `As-Is`, `Skip`).
 - `clio ls` / `clio show`: structured tables and release/work/person summary cards.
-- `clio player`: fullscreen `screen` surface (`font = "sans"`) with live query bar, album/track table, detail/credits pane, queue dock, and transport controls.
+- `clio player [--tab releases|tracks|queue] [query]`: the one player, a fullscreen `screen` surface (`font = "sans"`). Releases, Tracks and Queue views share a filter (text and idiom), with the selected item's card beside the table (above it on a narrow pane or phone) and a dock for seek, volume and transport. Play replaces the queue and says so in a toast; Play next and Append sit beside it; queue entries are removed and moved from row menus, card buttons or keys. It reopens on the view and filter it was left on. It stays usable if the daemon goes away (Offline, retrying).
 - Outside Tern, every command renders clean plain text / ANSI tables or `--json`.
 
 ### Thin Tern Luau Plugin (`tern/`)

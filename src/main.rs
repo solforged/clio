@@ -19,8 +19,10 @@ use clio::scan::{ScanOptions, ScanReport, scan_library};
 use clio::store::{ListOptions, SortBy, Store, UndoBatchInfo};
 use clio::tags::{FieldEdit, TagPatch};
 use clio::ui::{
-    format_duration, player::run_player, print_release_details, print_releases, print_review_list,
-    print_tracks, review::run_tsp_review,
+    format_duration,
+    player::{PlayerOptions, PlayerTab, run_player},
+    print_release_details, print_releases, print_review_list, print_tracks,
+    review::run_tsp_review,
 };
 use std::io::{self, IsTerminal, Write};
 use std::num::NonZeroUsize;
@@ -81,6 +83,23 @@ impl From<SortArg> for SortBy {
             SortArg::Length => Self::Length,
             SortArg::Added => Self::Added,
             SortArg::Path => Self::Path,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum TabArg {
+    Releases,
+    Tracks,
+    Queue,
+}
+
+impl From<TabArg> for PlayerTab {
+    fn from(value: TabArg) -> Self {
+        match value {
+            TabArg::Releases => Self::Releases,
+            TabArg::Tracks => Self::Tracks,
+            TabArg::Queue => Self::Queue,
         }
     }
 }
@@ -444,8 +463,14 @@ enum Command {
         null_backend: bool,
     },
     /// Open the fullscreen interactive TSP player surface.
+    ///
+    /// It starts on the view and filter it was last left on; the options and query given here win.
+    /// Options go before the query.
     Player {
-        /// Optional initial library filter query.
+        /// Open on this view.
+        #[arg(long, value_enum)]
+        tab: Option<TabArg>,
+        /// Initial library filter query.
         #[arg(allow_hyphen_values = true)]
         terms: Vec<String>,
     },
@@ -1248,7 +1273,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 Err(msg) => Err(msg),
             }
         }
-        Command::Player { terms } => {
+        Command::Player { tab, terms } => {
             if cli.json {
                 let store = Store::open(&loaded.paths.database_file).map_err(|e| e.to_string())?;
                 let query = Query::parse(&terms.join(" ")).map_err(|e| e.to_string())?;
@@ -1280,7 +1305,11 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
                 return Ok(());
             }
-            run_player(&loaded, &spawn_ctx, terms.join(" "))
+            let options = PlayerOptions {
+                query: (!terms.is_empty()).then(|| terms.join(" ")),
+                tab: tab.map(PlayerTab::from),
+            };
+            run_player(&loaded, &spawn_ctx, options)
         }
     }
 }

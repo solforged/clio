@@ -40,6 +40,12 @@ pub fn map_key(app: &PlayerApp, key: &Key) -> Option<PlayerMsg> {
     if key.is("ctrl+c") {
         return Some(M::Quit);
     }
+    if app.keys_open {
+        // The key sheet is modal: Escape, `?` or `q` close it and nothing else is heard.
+        let plain = !key.ctrl && !key.alt && !key.meta;
+        let closes = plain && matches!(key.name.as_str(), "escape" | "q" | "?");
+        return closes.then_some(M::ToggleKeys);
+    }
     if app.confirm_clear {
         return if key.is("escape") {
             Some(M::CancelClear)
@@ -65,6 +71,7 @@ pub fn map_key(app: &PlayerApp, key: &Key) -> Option<PlayerMsg> {
         ("tab", false) | ("]", _) => Some(M::Tab(app.tab.turn(false))),
         ("tab", true) | ("[", _) => Some(M::Tab(app.tab.turn(true))),
         ("/", _) if !queue => Some(M::FocusFilter),
+        ("?", _) => Some(M::ToggleKeys),
 
         ("j" | "down", false) => Some(M::Move(Nav::Down)),
         ("k" | "up", false) => Some(M::Move(Nav::Up)),

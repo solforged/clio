@@ -1,9 +1,11 @@
-//! The filter field: what is typed, what is applied to the lists, and the rules between the two.
+//! The filter: the text field and the idiom chips, and what they apply to the lists.
 //!
 //! Typing edits a draft. Enter applies it (a query that does not parse keeps the field focused and
-//! marked), Escape or leaving the field reverts the draft to what is applied.
+//! marked), Escape or leaving the field reverts the draft to what is applied. The idiom composes
+//! with the applied text as one more `idiom:` clause.
 
-use crate::query::{Query, QueryError};
+use crate::model::Idiom;
+use crate::query::{Clause, FieldKey, FieldValue, Predicate, Query, QueryError};
 
 /// One change to the field, from a key or a paste.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +42,7 @@ pub struct Filter {
     applied: String,
     editing: bool,
     error: Option<String>,
+    idiom: Option<Idiom>,
 }
 
 impl Filter {
@@ -74,9 +77,20 @@ impl Filter {
         self.error.as_deref()
     }
 
-    /// Whether a query is applied (something Escape can back out of).
+    pub fn idiom(&self) -> Option<Idiom> {
+        self.idiom
+    }
+
+    /// Narrows to one idiom (or back to all). Whether that changed anything.
+    pub fn set_idiom(&mut self, idiom: Option<Idiom>) -> bool {
+        let changed = self.idiom != idiom;
+        self.idiom = idiom;
+        changed
+    }
+
+    /// Whether anything is applied (something Escape can back out of).
     pub fn is_applied(&self) -> bool {
-        !self.applied.trim().is_empty()
+        !self.applied.trim().is_empty() || self.idiom.is_some()
     }
 
     /// The caret in UTF-16 units, as the `input` node wants it.
@@ -88,8 +102,21 @@ impl Filter {
             .sum()
     }
 
+    /// The applied text and idiom as one query.
     pub fn query(&self) -> Result<Query, QueryError> {
-        Query::parse(&self.applied)
+        let mut query = Query::parse(&self.applied)?;
+        if let Some(idiom) = self.idiom {
+            query.clauses.push(Clause {
+                negated: false,
+                predicate: Predicate::Field {
+                    key: FieldKey::Idiom,
+                    value: FieldValue::Text {
+                        value: idiom.as_str().to_string(),
+                    },
+                },
+            });
+        }
+        Ok(query)
     }
 
     /// Puts the caret in the field, after the draft.
@@ -106,11 +133,12 @@ impl Filter {
         self.error = None;
     }
 
-    /// Empties the field and the applied query. Whether the applied query changed.
+    /// Empties the field, the applied query and the idiom. Whether the lists must reload.
     pub fn clear(&mut self) -> bool {
-        let changed = !self.applied.is_empty();
+        let changed = !self.applied.is_empty() || self.idiom.is_some();
         self.draft.clear();
         self.applied.clear();
+        self.idiom = None;
         self.cursor = 0;
         self.editing = false;
         self.error = None;
@@ -232,6 +260,28 @@ mod tests {
         let bad = Filter::new("composer:\"bach");
         assert!(bad.error().is_some());
         assert_eq!(bad.applied(), "");
+    }
+
+    #[test]
+    fn the_idiom_composes_with_the_applied_text() {
+        use crate::query::{FieldKey, Predicate};
+        let mut f = Filter::new("bach");
+        assert_eq!(f.query().unwrap().clauses.len(), 1);
+        assert!(f.set_idiom(Some(Idiom::Score)));
+        assert!(!f.set_idiom(Some(Idiom::Score)));
+        let query = f.query().unwrap();
+        assert!(matches!(
+            &query.clauses[1].predicate,
+            Predicate::Field {
+                key: FieldKey::Idiom,
+                ..
+            }
+        ));
+        assert!(f.is_applied());
+
+        assert!(f.clear());
+        assert_eq!((f.idiom(), f.applied()), (None, ""));
+        assert!(!f.is_applied());
     }
 
     #[test]

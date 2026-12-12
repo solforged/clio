@@ -1,0 +1,15 @@
+# clio player with nothing to show, at phone width: the empty queue and the way out of it, then a
+# filter that matches nothing.
+size 390 844 3
+appearance dark
+ready
+run "@CLIO@ queue --clear"
+run "@CLIO@ player --tab queue"
+await "Nothing queued"
+shot player-empty-queue
+key [
+key /
+type "zzzzzz"
+key Enter
+await "No tracks match"
+shot player-empty-filter

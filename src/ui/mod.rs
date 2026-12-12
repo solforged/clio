@@ -2,7 +2,7 @@ pub mod player;
 pub mod review;
 
 use crate::import::ReviewSummary;
-use crate::model::{CreditRole, Idiom, ReleaseDetail, ReleaseRow, TrackRow};
+use crate::model::{CreditRole, ReleaseDetail, ReleaseRow, TrackRow};
 use std::fmt::Write as _;
 use tern_sdk::ui::{
     self, BadgeSpec, Column, Node, Span, TableRow, TextAlign, TextCell, Tone, Truncate, View,
@@ -45,16 +45,6 @@ pub fn format_specs(
         parts.push(format!("{kbps}kbps"));
     }
     parts.join(" ")
-}
-
-pub fn idiom_tone(idiom: Idiom) -> Tone {
-    match idiom {
-        Idiom::Album => Tone::Neutral,
-        Idiom::Classical => Tone::Info,
-        Idiom::Score => Tone::Accent,
-        Idiom::Live => Tone::Warning,
-        Idiom::Compilation | Idiom::Spoken | Idiom::Single => Tone::Muted,
-    }
 }
 
 pub fn confidence_tone(score: f64) -> Tone {
@@ -388,10 +378,7 @@ pub fn build_releases_view(rows: &[ReleaseRow]) -> View {
                 .cell("album", album_cell)
                 .cell("artist", row.album_artist.clone())
                 .cell("year", year)
-                .cell(
-                    "idiom",
-                    BadgeSpec::new(row.idiom.as_str()).tone(idiom_tone(row.idiom)),
-                )
+                .cell("idiom", BadgeSpec::new(row.idiom.as_str()))
                 .cell("tracks", row.track_count.to_string())
                 .cell("length", format_duration(row.total_length_ms))
                 .cell("formats", formats),
@@ -464,7 +451,7 @@ pub fn build_release_details_view(releases: &[ReleaseDetail]) -> View {
             .key(format!("card_{idx}"))
             .head(rel.title.clone())
             .meta(meta)
-            .end(ui::badge(rel.idiom.as_str()).tone(idiom_tone(rel.idiom)))
+            .end(ui::badge(rel.idiom.as_str()))
             .child(kv.key("kv"));
         children.push(card.into());
 
@@ -647,7 +634,7 @@ pub fn print_review_list(items: &[ReviewSummary]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Credit, Provenance, ProvenanceSource, TrackDetail};
+    use crate::model::{Credit, Idiom, Provenance, ProvenanceSource, TrackDetail};
     use std::collections::BTreeMap;
 
     #[test]
