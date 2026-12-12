@@ -236,7 +236,7 @@ end
 transport("play-pause", "Play / pause", "play", { "pause" })
 transport("next", "Next track", "frame-next", { "next" })
 transport("prev", "Previous track", "frame-prev", { "prev" })
-transport("stop", "Stop", "stop", { "stop" })
+transport("stop", "Stop playback", "stop", { "stop" })
 transport("shuffle", "Shuffle queue", "swap", { "queue", "--shuffle" })
 
 localCommand("repeat", "Cycle repeat", "repeat", function(_cx)
@@ -499,7 +499,7 @@ end
 
 tern.command({
 	id = "open-player",
-	title = "Open player",
+	title = "Open Clio player",
 	icon = "open",
 	run = function(cx: WindowCx)
 		openSurface(cx, PLAYER)
@@ -508,7 +508,7 @@ tern.command({
 
 tern.command({
 	id = "review-inbox",
-	title = "Open review queue",
+	title = "Open Clio review queue",
 	icon = "inbox",
 	run = function(cx: WindowCx)
 		openSurface(cx, REVIEW)
