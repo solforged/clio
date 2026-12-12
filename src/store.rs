@@ -136,6 +136,14 @@ pub struct ListOptions {
     pub approx_threshold: f64,
 }
 
+/// What a query matches in total, however many rows a list shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Counts {
+    pub releases: usize,
+    pub tracks: usize,
+    pub length_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UndoBatchInfo {
     pub id: i64,
@@ -1151,6 +1159,32 @@ impl Store {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    /// The release count, track count and total length of everything `query` matches. The sort and
+    /// limit of `opts` do not apply; its missing-track flags do.
+    pub fn count_matches(&self, query: &Query, opts: &ListOptions) -> Result<Counts, StoreError> {
+        let now = unix_now_secs();
+        let (where_sql, params) = build_where(query, opts, now)?;
+        let sql = format!(
+            "SELECT COUNT(DISTINCT r.id), COUNT(*), COALESCE(SUM(t.length_ms), 0)
+             FROM tracks t
+             JOIN releases r ON r.id = t.release_id
+             LEFT JOIN works w ON w.id = t.work_id
+             {where_sql}"
+        );
+        self.conn
+            .query_row(&sql, params_from_iter(params.iter()), |row| {
+                let releases: i64 = row.get(0)?;
+                let tracks: i64 = row.get(1)?;
+                let length_ms: i64 = row.get(2)?;
+                Ok(Counts {
+                    releases: releases.max(0) as usize,
+                    tracks: tracks.max(0) as usize,
+                    length_ms: length_ms.max(0) as u64,
+                })
+            })
+            .map_err(StoreError::from)
     }
 
     pub fn query_releases(
@@ -2320,6 +2354,59 @@ mod tests {
 
         let regex_q = Query::parse(r#"title:~"^terra""#).unwrap();
         assert_eq!(store.query_tracks(&regex_q, &opts).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn counts_cover_every_match_whatever_the_list_limit() {
+        let mut store = Store::open_in_memory().unwrap();
+        let second = ScannedTrack {
+            rel_path: "Live/Berlin/01 Opening.flac".to_string(),
+            dir_hint: "Live/Berlin".to_string(),
+            head_hash: "def456".to_string(),
+            title: "Opening".to_string(),
+            album: "Live in Berlin".to_string(),
+            idiom: Idiom::Live,
+            length_ms: 60_000,
+            mb_recording_id: None,
+            mb_release_id: None,
+            art_path: None,
+            ..sample_track()
+        };
+        let batch = ScanBatch {
+            upserts: vec![sample_track(), second],
+            ..Default::default()
+        };
+        store.apply_scan_batch(&batch, 1_700_000_100).unwrap();
+
+        let opts = ListOptions {
+            limit: Some(1),
+            ..Default::default()
+        };
+        let all = Query::parse("").unwrap();
+        assert_eq!(store.query_tracks(&all, &opts).unwrap().len(), 1);
+        assert_eq!(
+            store.count_matches(&all, &opts).unwrap(),
+            Counts {
+                releases: 2,
+                tracks: 2,
+                length_ms: 245_000
+            }
+        );
+
+        let live = Query::parse("idiom:live").unwrap();
+        assert_eq!(
+            store.count_matches(&live, &opts).unwrap(),
+            Counts {
+                releases: 1,
+                tracks: 1,
+                length_ms: 60_000
+            }
+        );
+        let none = Query::parse("idiom:spoken").unwrap();
+        assert_eq!(
+            store.count_matches(&none, &opts).unwrap(),
+            Counts::default()
+        );
     }
 
     #[test]
