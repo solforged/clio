@@ -1,20 +1,61 @@
 --!strict
--- Clio Tern window half (Slice 5 skeleton).
--- Registers global command palette actions and keybindable transport commands
--- backed by the `clio` CLI.
+-- Clio Tern window half.
+-- Registers command palette entries, bindable playback actions, fuzzy `cx:pick`
+-- launchers over the local Clio library, and quick openers for the Clio Player
+-- block and Review Queue.
 
-local function runClio(args: { string }, label: string)
+type ReleaseRow = {
+	id: number,
+	title: string,
+	album_artist: string,
+	year: number?,
+	idiom: string,
+	track_count: number,
+	total_length_ms: number,
+}
+
+type TrackRow = {
+	id: number,
+	release_id: number,
+	title: string,
+	artist: string,
+	album: string,
+	year: number?,
+	length_ms: number,
+	format: string,
+}
+
+local function trim(text: string): string
+	return (text:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function formatDuration(ms: number): string
+	local total = math.floor(math.max(ms, 0) / 1000)
+	local mins = math.floor(total / 60)
+	local secs = total % 60
+	return string.format("%d:%02d", mins, secs)
+end
+
+local function runClio(args: { string }, label: string, successToast: boolean?)
+	if tern.runtime.os == "ios" then
+		return
+	end
 	local argv = { "clio" }
 	for _, arg in args do
 		table.insert(argv, arg)
 	end
-	tern.process.run(argv, { timeout_ms = 5000 }, function(result, cx)
+	tern.process.run(argv, { timeout_ms = 8000 }, function(result, cx)
 		if not cx then
 			return
 		end
 		if result.status ~= 0 then
-			local err = (result.stderr:gsub("^%s+", ""):gsub("%s+$", ""))
+			local err = trim(result.stderr)
 			cx:toast("error", label, if err ~= "" then err else `clio exited with status {result.status}`)
+		elseif successToast then
+			local out = trim(result.stdout)
+			if out ~= "" then
+				cx:toast("info", label, out)
+			end
 		end
 	end)
 end
@@ -24,23 +65,179 @@ tern.command({
 	title = "Clio: Play / Pause",
 	icon = "play",
 	run = function()
-		runClio({ "pause" }, "Clio: Play / Pause")
+		runClio({ "pause" }, "Clio: Play / Pause", false)
 	end,
 })
 
 tern.command({
 	id = "next",
 	title = "Clio: Next Track",
+	icon = "frame-next",
 	run = function()
-		runClio({ "next" }, "Clio: Next Track")
+		runClio({ "next" }, "Clio: Next Track", false)
 	end,
 })
 
 tern.command({
 	id = "prev",
 	title = "Clio: Previous Track",
+	icon = "frame-prev",
 	run = function()
-		runClio({ "prev" }, "Clio: Previous Track")
+		runClio({ "prev" }, "Clio: Previous Track", false)
+	end,
+})
+
+tern.command({
+	id = "stop",
+	title = "Clio: Stop",
+	icon = "stop",
+	run = function()
+		runClio({ "stop" }, "Clio: Stop", false)
+	end,
+})
+
+tern.command({
+	id = "shuffle",
+	title = "Clio: Shuffle Queue",
+	icon = "repeat",
+	run = function()
+		runClio({ "queue", "--shuffle" }, "Clio: Shuffle Queue", false)
+	end,
+})
+
+tern.command({
+	id = "pick-play",
+	title = "Clio: Pick Release & Play…",
+	icon = "search",
+	run = function(cx: WindowCx)
+		if tern.runtime.os == "ios" then
+			cx:toast("error", "Clio unavailable", "Local processes are not supported on iOS.")
+			return
+		end
+		tern.process.run({ "clio", "ls", "--albums", "--limit", "500", "--json" }, { timeout_ms = 8000 }, function(res, pickCx)
+			if not pickCx then
+				return
+			end
+			if res.status ~= 0 then
+				local err = trim(res.stderr)
+				pickCx:toast("error", "Clio: Pick Release", if err ~= "" then err else "Could not list releases.")
+				return
+			end
+			local ok, decoded = pcall(tern.json.decode, res.stdout)
+			if not ok or type(decoded) ~= "table" then
+				pickCx:toast("error", "Clio: Pick Release", "Invalid JSON from `clio ls --albums --json`.")
+				return
+			end
+			local releases = decoded :: { ReleaseRow }
+			if #releases == 0 then
+				pickCx:toast("info", "Clio library is empty", "Run `clio scan` or `clio import` first.")
+				return
+			end
+			local items: { PickItem } = {}
+			for _, rel in releases do
+				local year = if rel.year then tostring(rel.year) else "----"
+				table.insert(items, {
+					label = `{rel.album_artist} — {rel.title}`,
+					detail = `{year} · {rel.track_count} tracks · {formatDuration(rel.total_length_ms)}`,
+					group = rel.idiom,
+					icon = "play",
+					release_id = rel.id,
+				})
+			end
+			pickCx:pick({
+				items = items,
+				placeholder = "Search releases to play…",
+				icon = "play",
+				action = "Play",
+			}):next(function(chosen, err, afterCx)
+				if err or not chosen then
+					return
+				end
+				local relId = (chosen :: any).release_id
+				if relId then
+					runClio({ "play", "--release", tostring(relId) }, "Clio: Playing Release", true)
+				elseif afterCx then
+					afterCx:toast("error", "Clio: Pick Release", "Missing release ID.")
+				end
+			end)
+		end)
+	end,
+})
+
+tern.command({
+	id = "pick-track",
+	title = "Clio: Pick Track & Play…",
+	icon = "search",
+	run = function(cx: WindowCx)
+		if tern.runtime.os == "ios" then
+			cx:toast("error", "Clio unavailable", "Local processes are not supported on iOS.")
+			return
+		end
+		tern.process.run({ "clio", "ls", "--limit", "500", "--json" }, { timeout_ms = 8000 }, function(res, pickCx)
+			if not pickCx then
+				return
+			end
+			if res.status ~= 0 then
+				local err = trim(res.stderr)
+				pickCx:toast("error", "Clio: Pick Track", if err ~= "" then err else "Could not list tracks.")
+				return
+			end
+			local ok, decoded = pcall(tern.json.decode, res.stdout)
+			if not ok or type(decoded) ~= "table" then
+				pickCx:toast("error", "Clio: Pick Track", "Invalid JSON from `clio ls --json`.")
+				return
+			end
+			local tracks = decoded :: { TrackRow }
+			if #tracks == 0 then
+				pickCx:toast("info", "Clio library is empty", "Run `clio scan` or `clio import` first.")
+				return
+			end
+			local items: { PickItem } = {}
+			for _, tr in tracks do
+				table.insert(items, {
+					label = `{tr.artist} — {tr.title}`,
+					detail = `{tr.album} · {formatDuration(tr.length_ms)} · {string.upper(tr.format)}`,
+					icon = "play",
+					track_id = tr.id,
+				})
+			end
+			pickCx:pick({
+				items = items,
+				placeholder = "Search tracks to play…",
+				icon = "play",
+				action = "Play",
+			}):next(function(chosen, err, _afterCx)
+				if err or not chosen then
+					return
+				end
+				local trackId = (chosen :: any).track_id
+				if trackId then
+					runClio({ "play", "--track", tostring(trackId) }, "Clio: Playing Track", true)
+				end
+			end)
+		end)
+	end,
+})
+
+tern.command({
+	id = "play-query",
+	title = "Clio: Play Query…",
+	icon = "play",
+	run = function(cx: WindowCx)
+		cx:prompt({
+			placeholder = "composer:bach year:1990s idiom:score",
+			icon = "play",
+			action = "Play",
+		}):next(function(query, err, _afterCx)
+			if err or not query then
+				return
+			end
+			local trimmed = trim(query)
+			if trimmed == "" then
+				return
+			end
+			runClio({ "play", trimmed }, "Clio: Play Query", true)
+		end)
 	end,
 })
 
@@ -51,6 +248,20 @@ tern.command({
 	run = function(cx: WindowCx)
 		if not cx:new_block("clio.player", {}, "beside") then
 			cx:toast("error", "Could not open Clio Player", "The Clio host plugin is not ready.")
+		end
+	end,
+})
+
+tern.command({
+	id = "review-inbox",
+	title = "Clio: Open Review Queue",
+	icon = "inbox",
+	run = function(cx: WindowCx)
+		local pane = cx.session:focused()
+		if pane then
+			cx.layout:split(pane, "right", { command = "clio review" })
+		else
+			cx.layout:new_tab({ command = "clio review" })
 		end
 	end,
 })

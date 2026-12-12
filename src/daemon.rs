@@ -102,6 +102,27 @@ pub enum DaemonRequest {
         #[serde(default)]
         shuffle: bool,
     },
+    PlayRelease {
+        release_id: i64,
+        #[serde(default)]
+        append: bool,
+        #[serde(default)]
+        next: bool,
+        #[serde(default)]
+        shuffle: bool,
+    },
+    PlayTrack {
+        track_id: i64,
+        #[serde(default)]
+        append: bool,
+        #[serde(default)]
+        next: bool,
+        #[serde(default)]
+        shuffle: bool,
+    },
+    PreviewFile {
+        path: PathBuf,
+    },
     PlayIndex {
         index: usize,
     },
@@ -373,7 +394,7 @@ impl DaemonEngine {
                     approx_threshold: self.config.import.auto_apply_threshold,
                     ..Default::default()
                 };
-                let mut entries = match self.store.query_queue_entries(&parsed, &opts) {
+                let entries = match self.store.query_queue_entries(&parsed, &opts) {
                     Ok(rows) => rows,
                     Err(e) => {
                         return (
@@ -384,47 +405,81 @@ impl DaemonEngine {
                         );
                     }
                 };
-                if entries.is_empty() {
+                (
+                    self.enqueue_and_play(entries, append, next, shuffle).await,
+                    false,
+                )
+            }
+            DaemonRequest::PlayRelease {
+                release_id,
+                append,
+                next,
+                shuffle,
+            } => {
+                let entries = match self.store.queue_entries_for_release(release_id) {
+                    Ok(rows) => rows,
+                    Err(e) => {
+                        return (
+                            DaemonResponse::Err {
+                                message: e.to_string(),
+                            },
+                            false,
+                        );
+                    }
+                };
+                (
+                    self.enqueue_and_play(entries, append, next, shuffle).await,
+                    false,
+                )
+            }
+            DaemonRequest::PlayTrack {
+                track_id,
+                append,
+                next,
+                shuffle,
+            } => {
+                let entries = match self.store.queue_entry_for_track(track_id) {
+                    Ok(Some(row)) => vec![row],
+                    Ok(None) => Vec::new(),
+                    Err(e) => {
+                        return (
+                            DaemonResponse::Err {
+                                message: e.to_string(),
+                            },
+                            false,
+                        );
+                    }
+                };
+                (
+                    self.enqueue_and_play(entries, append, next, shuffle).await,
+                    false,
+                )
+            }
+            DaemonRequest::PreviewFile { path } => {
+                if !path.is_file() {
                     return (
                         DaemonResponse::Err {
-                            message: "no matching tracks to play".to_string(),
+                            message: format!("preview file not found: {}", path.display()),
                         },
                         false,
                     );
                 }
-
-                if append {
-                    let was_empty = self.queue.is_empty();
-                    self.queue.append(entries);
-                    if shuffle {
-                        self.queue.shuffle_work_aware(unix_now_ms());
-                    }
+                if let Some(active) = &mut self.active_listen {
+                    active.pause();
+                }
+                if let Err(e) = self.backend.load_file(&path, 0).await {
+                    return (
+                        DaemonResponse::Err {
+                            message: format!("preview failed: {e}"),
+                        },
+                        false,
+                    );
+                }
+                self.loaded_in_backend = false;
+                if self.state == PlaybackStatusKind::Playing {
+                    self.state = PlaybackStatusKind::Paused;
                     self.persist();
-                    self.publish_queue_changed();
-                    if was_empty && let Err(msg) = self.load_current(0).await {
-                        return (DaemonResponse::Err { message: msg }, false);
-                    }
-                } else if next {
-                    let was_empty = self.queue.is_empty();
-                    self.queue.insert_next(entries);
-                    self.persist();
-                    self.publish_queue_changed();
-                    if was_empty && let Err(msg) = self.load_current(0).await {
-                        return (DaemonResponse::Err { message: msg }, false);
-                    }
-                } else {
-                    if shuffle {
-                        let mut tmp = Queue::default();
-                        tmp.replace(entries);
-                        tmp.cursor = None;
-                        tmp.shuffle_work_aware(unix_now_ms());
-                        entries = tmp.entries;
-                    }
-                    self.queue.replace(entries);
-                    self.publish_queue_changed();
-                    if let Err(msg) = self.load_current(0).await {
-                        return (DaemonResponse::Err { message: msg }, false);
-                    }
+                    self.publish_state();
                 }
                 (self.ok_response(None), false)
             }
@@ -648,6 +703,55 @@ impl DaemonEngine {
         }
     }
 
+    async fn enqueue_and_play(
+        &mut self,
+        mut entries: Vec<QueueEntry>,
+        append: bool,
+        next: bool,
+        shuffle: bool,
+    ) -> DaemonResponse {
+        if entries.is_empty() {
+            return DaemonResponse::Err {
+                message: "no matching tracks to play".to_string(),
+            };
+        }
+
+        if append {
+            let was_empty = self.queue.is_empty();
+            self.queue.append(entries);
+            if shuffle {
+                self.queue.shuffle_work_aware(unix_now_ms());
+            }
+            self.persist();
+            self.publish_queue_changed();
+            if was_empty && let Err(msg) = self.load_current(0).await {
+                return DaemonResponse::Err { message: msg };
+            }
+        } else if next {
+            let was_empty = self.queue.is_empty();
+            self.queue.insert_next(entries);
+            self.persist();
+            self.publish_queue_changed();
+            if was_empty && let Err(msg) = self.load_current(0).await {
+                return DaemonResponse::Err { message: msg };
+            }
+        } else {
+            if shuffle {
+                let mut tmp = Queue::default();
+                tmp.replace(entries);
+                tmp.cursor = None;
+                tmp.shuffle_work_aware(unix_now_ms());
+                entries = tmp.entries;
+            }
+            self.queue.replace(entries);
+            self.publish_queue_changed();
+            if let Err(msg) = self.load_current(0).await {
+                return DaemonResponse::Err { message: msg };
+            }
+        }
+        self.ok_response(None)
+    }
+
     async fn resume_or_start(&mut self) -> DaemonResponse {
         if self.queue.is_empty() {
             return DaemonResponse::Err {
@@ -683,6 +787,9 @@ impl DaemonEngine {
     async fn handle_backend_event(&mut self, ev: BackendEvent) {
         match ev {
             BackendEvent::PositionMs(ms) => {
+                if !self.loaded_in_backend {
+                    return;
+                }
                 let drift = self.position_ms.abs_diff(ms);
                 self.position_ms = ms;
                 self.anchor_unix_ms = unix_now_ms();
@@ -716,6 +823,9 @@ impl DaemonEngine {
                 }
             }
             BackendEvent::TrackEnded => {
+                if !self.loaded_in_backend {
+                    return;
+                }
                 if self.queue.advance(true).is_some() {
                     if let Err(err) = self.load_current(0).await {
                         let _ = self.event_tx.send(DaemonEvent::Error { message: err });

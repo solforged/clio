@@ -5,10 +5,9 @@ use clio::daemon::{
     PlaybackStatusKind, SpawnContext, run_daemon, send_request, subscribe_events, unix_now_ms,
 };
 use clio::import::{
-    ImportOptions, ImportReport, ReviewSummary, add_review_mbid_candidate, apply_review_as_is,
+    ImportOptions, ImportReport, add_review_mbid_candidate, apply_review_as_is,
     apply_review_candidate, import_paths, list_reviews, load_review_payload, skip_review_item,
 };
-use clio::model::{CreditRole, ReleaseDetail, ReleaseRow, TrackRow};
 use clio::ops::{
     AttrEdit, AttrScope, OrganizePlan, RetagPlan, apply_attr, apply_organize, apply_retag,
     apply_undo, plan_organize, plan_retag,
@@ -19,6 +18,10 @@ use clio::query::Query;
 use clio::scan::{ScanOptions, ScanReport, scan_library};
 use clio::store::{ListOptions, SortBy, Store, UndoBatchInfo};
 use clio::tags::{FieldEdit, TagPatch};
+use clio::ui::{
+    format_duration, player::run_player, print_release_details, print_releases, print_review_list,
+    print_tracks, review::run_tsp_review,
+};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -362,8 +365,14 @@ enum Command {
         #[arg(long)]
         shuffle: bool,
         /// Jump to a 1-based index in the current queue.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["release", "track"])]
         index: Option<usize>,
+        /// Play all tracks of a specific release ID.
+        #[arg(long, conflicts_with_all = ["index", "track"])]
+        release: Option<i64>,
+        /// Play a specific track ID.
+        #[arg(long, conflicts_with_all = ["index", "release"])]
+        track: Option<i64>,
         /// Query terms (empty resumes paused playback).
         #[arg(allow_hyphen_values = true)]
         terms: Vec<String>,
@@ -415,8 +424,12 @@ enum Command {
         #[arg(long)]
         null_backend: bool,
     },
-    /// Open the fullscreen interactive TSP player surface (Slice 5).
-    Player,
+    /// Open the fullscreen interactive TSP player surface.
+    Player {
+        /// Optional initial library filter query.
+        #[arg(allow_hyphen_values = true)]
+        terms: Vec<String>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -523,7 +536,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let out = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
                     println!("{out}");
                 } else {
-                    print_release_rows(&rows);
+                    print_releases(&rows)?;
                 }
             } else {
                 let rows = store
@@ -533,7 +546,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     let out = serde_json::to_string_pretty(&rows).map_err(|e| e.to_string())?;
                     println!("{out}");
                 } else {
-                    print_track_rows(&rows);
+                    print_tracks(&rows)?;
                 }
             }
             Ok(())
@@ -559,15 +572,8 @@ fn run(cli: Cli) -> Result<(), String> {
             if cli.json {
                 let out = serde_json::to_string_pretty(&releases).map_err(|e| e.to_string())?;
                 println!("{out}");
-            } else if releases.is_empty() {
-                println!("No matching releases.");
             } else {
-                for (idx, release) in releases.iter().enumerate() {
-                    if idx > 0 {
-                        println!();
-                    }
-                    print_release_detail(release);
-                }
+                print_release_details(&releases)?;
             }
             Ok(())
         }
@@ -960,8 +966,26 @@ fn run(cli: Cli) -> Result<(), String> {
                         serde_json::to_string_pretty(&items).map_err(|e| e.to_string())?
                     );
                 } else {
-                    print_review_list(&items);
+                    print_review_list(&items)?;
                 }
+                return Ok(());
+            }
+
+            let pending = list_reviews(&store, false).map_err(|e| e.to_string())?;
+            if pending.is_empty() {
+                println!("Review queue is empty.");
+                return Ok(());
+            }
+            if run_tsp_review(
+                &mut store,
+                &loaded.config,
+                &root,
+                &loaded.paths.cache_dir,
+                &loaded.paths.socket_path,
+                &spawn_ctx,
+                &extra_attrs,
+                &pending,
+            )? {
                 return Ok(());
             }
 
@@ -1006,6 +1030,8 @@ fn run(cli: Cli) -> Result<(), String> {
             next,
             shuffle,
             index,
+            release,
+            track,
             terms,
         } => {
             let req = if let Some(idx) = index {
@@ -1013,6 +1039,20 @@ fn run(cli: Cli) -> Result<(), String> {
                     return Err("queue index is 1-based (must be >= 1)".to_string());
                 }
                 DaemonRequest::PlayIndex { index: idx - 1 }
+            } else if let Some(release_id) = release {
+                DaemonRequest::PlayRelease {
+                    release_id,
+                    append,
+                    next,
+                    shuffle,
+                }
+            } else if let Some(track_id) = track {
+                DaemonRequest::PlayTrack {
+                    track_id,
+                    append,
+                    next,
+                    shuffle,
+                }
             } else {
                 DaemonRequest::PlayQuery {
                     query: terms.join(" "),
@@ -1180,8 +1220,39 @@ fn run(cli: Cli) -> Result<(), String> {
                 Err(msg) => Err(msg),
             }
         }
-        Command::Player => {
-            Err("not implemented yet — see docs/design.md for the slice plan".to_string())
+        Command::Player { terms } => {
+            if cli.json {
+                let store = Store::open(&loaded.paths.database_file).map_err(|e| e.to_string())?;
+                let query = Query::parse(&terms.join(" ")).map_err(|e| e.to_string())?;
+                let opts = ListOptions {
+                    sort: SortBy::Library,
+                    desc: false,
+                    limit: Some(500),
+                    include_missing: false,
+                    only_missing: false,
+                    approx_threshold: loaded.config.import.auto_apply_threshold,
+                };
+                let releases = store
+                    .query_releases(&query, &opts)
+                    .map_err(|e| e.to_string())?;
+                let resp = run_async(send_request(
+                    &loaded.paths.socket_path,
+                    &spawn_ctx,
+                    &DaemonRequest::QueueList,
+                ))?;
+                let (snap, queue) = unwrap_daemon_ok(resp)?;
+                let payload = serde_json::json!({
+                    "snapshot": snap,
+                    "queue": queue.unwrap_or_default(),
+                    "releases": releases,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+                return Ok(());
+            }
+            run_player(&loaded, &spawn_ctx, terms.join(" "))
         }
     }
 }
@@ -1400,186 +1471,6 @@ fn print_scan_report(report: &ScanReport) {
     }
 }
 
-fn print_track_rows(rows: &[TrackRow]) {
-    if rows.is_empty() {
-        println!("No matching tracks.");
-        return;
-    }
-    for row in rows {
-        let num = match (row.disc_number, row.track_number) {
-            (Some(d), Some(t)) if d > 1 => format!("{d}-{t:02}"),
-            (_, Some(t)) => format!("{t:02}"),
-            _ => "--".to_string(),
-        };
-        let year = row
-            .year
-            .map(|y| y.to_string())
-            .unwrap_or_else(|| "----".to_string());
-        let missing = if row.missing { " [missing]" } else { "" };
-        println!(
-            "{num:>5}  {} - {}  [{} · {year}]  {}  {}{missing}",
-            row.artist,
-            row.title,
-            row.album,
-            format_duration(row.length_ms),
-            row.format.to_ascii_uppercase(),
-        );
-    }
-}
-
-fn print_release_rows(rows: &[ReleaseRow]) {
-    if rows.is_empty() {
-        println!("No matching releases.");
-        return;
-    }
-    for row in rows {
-        let year = row
-            .year
-            .map(|y| y.to_string())
-            .unwrap_or_else(|| "----".to_string());
-        let formats = row
-            .formats
-            .iter()
-            .map(|f| f.to_ascii_uppercase())
-            .collect::<Vec<_>>()
-            .join("/");
-        let missing = if row.missing_tracks > 0 {
-            format!(" ({} missing)", row.missing_tracks)
-        } else {
-            String::new()
-        };
-        println!(
-            "{} — {}  ({year}, {}, {} tracks, {}, {formats}){missing}",
-            row.album_artist,
-            row.title,
-            row.idiom,
-            row.track_count,
-            format_duration(row.total_length_ms),
-        );
-    }
-}
-
-fn print_release_detail(rel: &ReleaseDetail) {
-    let year = rel
-        .year
-        .map(|y| y.to_string())
-        .unwrap_or_else(|| "----".to_string());
-    println!("{} — {} ({year})", rel.album_artist, rel.title);
-
-    let mut meta = vec![
-        format!("idiom: {}", rel.idiom),
-        format!("provenance: {}", rel.provenance.source.as_str()),
-    ];
-    if let Some(label) = &rel.label {
-        let cat = rel
-            .catalog_number
-            .as_deref()
-            .map(|c| format!(" [{c}]"))
-            .unwrap_or_default();
-        meta.push(format!("label: {label}{cat}"));
-    }
-    if let Some(art) = &rel.art_path {
-        meta.push(format!("art: {art}"));
-    }
-    println!("  {}", meta.join(" · "));
-
-    if let Some(mbid) = &rel.mb_release_id {
-        println!("  mb_release: {mbid}");
-    }
-    if !rel.attrs.is_empty() {
-        let pairs = rel
-            .attrs
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!("  attrs: {pairs}");
-    }
-
-    for track in &rel.tracks {
-        let num = match (track.disc_number, track.track_number) {
-            (Some(d), Some(t)) if d > 1 => format!("{d}-{t:02}"),
-            (_, Some(t)) => format!("{t:02}"),
-            _ => "--".to_string(),
-        };
-        let specs = format_specs(
-            &track.format,
-            track.sample_rate,
-            track.bit_depth,
-            track.bitrate_kbps,
-        );
-        let missing = if track.missing { " [missing]" } else { "" };
-        println!(
-            "  {num:>5}  {}  {}  ({specs}){missing}",
-            track.title,
-            format_duration(track.length_ms)
-        );
-        if track.artist != rel.album_artist {
-            println!("         artist: {}", track.artist);
-        }
-        if let Some(work) = &track.work {
-            let mov = track
-                .movement
-                .as_deref()
-                .map(|m| format!(" / {m}"))
-                .unwrap_or_default();
-            println!("         work: {work}{mov}");
-        }
-        let extra_credits: Vec<String> = track
-            .credits
-            .iter()
-            .filter(|c| !matches!(c.role, CreditRole::Artist | CreditRole::AlbumArtist))
-            .map(|c| match &c.instrument {
-                Some(inst) => format!("{}: {} ({inst})", c.role.as_str(), c.name),
-                None => format!("{}: {}", c.role.as_str(), c.name),
-            })
-            .collect();
-        if !extra_credits.is_empty() {
-            println!("         credits: {}", extra_credits.join("; "));
-        }
-        if !track.attrs.is_empty() {
-            let pairs = track
-                .attrs
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            println!("         attrs: {pairs}");
-        }
-        println!("         path: {}", track.rel_path);
-    }
-}
-
-fn format_duration(length_ms: u64) -> String {
-    let total_secs = length_ms / 1000;
-    let hours = total_secs / 3600;
-    let mins = (total_secs % 3600) / 60;
-    let secs = total_secs % 60;
-    if hours > 0 {
-        format!("{hours}:{mins:02}:{secs:02}")
-    } else {
-        format!("{mins}:{secs:02}")
-    }
-}
-
-fn format_specs(
-    format: &str,
-    sample_rate: Option<u32>,
-    bit_depth: Option<u8>,
-    bitrate_kbps: Option<u32>,
-) -> String {
-    let mut parts = vec![format.to_ascii_uppercase()];
-    if let (Some(bits), Some(rate)) = (bit_depth, sample_rate) {
-        parts.push(format!("{bits}bit/{:.1}kHz", f64::from(rate) / 1000.0));
-    } else if let Some(rate) = sample_rate {
-        parts.push(format!("{:.1}kHz", f64::from(rate) / 1000.0));
-    }
-    if let Some(kbps) = bitrate_kbps {
-        parts.push(format!("{kbps}kbps"));
-    }
-    parts.join(" ")
-}
-
 fn print_import_report(report: &ImportReport) {
     println!(
         "Import finished in {} ms — {} imported, {} queued for review, {} error(s).",
@@ -1625,24 +1516,6 @@ fn print_import_report(report: &ImportReport) {
     }
     for err in &report.errors {
         eprintln!("  ! {err}");
-    }
-}
-
-fn print_review_list(items: &[ReviewSummary]) {
-    if items.is_empty() {
-        println!("Review queue is empty.");
-        return;
-    }
-    for item in items {
-        let score = item
-            .best_score
-            .map(|s| format!("{:.0}%", s * 100.0))
-            .unwrap_or_else(|| " --".to_string());
-        let top = item.top_candidate.as_deref().unwrap_or("no candidates");
-        println!(
-            "  #{:<4} [{:<7}] {:<24} {:>4}  {} ({} track(s)) · {top}",
-            item.id, item.status, item.reason, score, item.source_dir, item.track_count
-        );
     }
 }
 

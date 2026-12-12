@@ -11,3 +11,4 @@ pub mod query;
 pub mod scan;
 pub mod store;
 pub mod tags;
+pub mod ui;

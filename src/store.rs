@@ -962,31 +962,49 @@ impl Store {
         );
 
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
-            let idiom_raw: String = row.get(8)?;
-            let length_ms: i64 = row.get(11)?;
-            Ok(QueueEntry {
-                track_id: row.get(0)?,
-                release_id: row.get(1)?,
-                work_id: row.get(2)?,
-                rel_path: row.get(3)?,
-                title: row.get(4)?,
-                artist: row.get(5)?,
-                album_artist: row.get(6)?,
-                album: row.get(7)?,
-                idiom: idiom_raw.parse().unwrap_or(Idiom::Album),
-                disc_number: row.get::<_, Option<i64>>(9)?.map(|v| v as u32),
-                track_number: row.get::<_, Option<i64>>(10)?.map(|v| v as u32),
-                length_ms: length_ms.max(0) as u64,
-                format: row.get(12)?,
-                art_path: row.get(13)?,
-            })
-        })?;
+        let rows = stmt.query_map(params_from_iter(params.iter()), map_queue_entry_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn queue_entries_for_release(
+        &self,
+        release_id: i64,
+    ) -> Result<Vec<QueueEntry>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.id, t.release_id, t.work_id, t.rel_path, t.title, t.artist,
+                    t.album_artist, t.album, r.idiom, t.disc_number, t.track_number,
+                    t.length_ms, t.format, r.art_path
+             FROM tracks t
+             JOIN releases r ON r.id = t.release_id
+             WHERE t.release_id = ?1 AND t.missing = 0
+             ORDER BY COALESCE(t.disc_number, 1), COALESCE(t.track_number, 999999), t.id",
+        )?;
+        let rows = stmt.query_map([release_id], map_queue_entry_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn queue_entry_for_track(&self, track_id: i64) -> Result<Option<QueueEntry>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT t.id, t.release_id, t.work_id, t.rel_path, t.title, t.artist,
+                        t.album_artist, t.album, r.idiom, t.disc_number, t.track_number,
+                        t.length_ms, t.format, r.art_path
+                 FROM tracks t
+                 JOIN releases r ON r.id = t.release_id
+                 WHERE t.id = ?1 AND t.missing = 0",
+                [track_id],
+                map_queue_entry_row,
+            )
+            .optional()
+            .map_err(StoreError::from)
     }
 
     pub fn load_all_present_releases(&self) -> Result<Vec<ReleaseDetail>, StoreError> {
@@ -1214,7 +1232,7 @@ impl Store {
         Ok(out)
     }
 
-    fn load_release_detail(
+    pub fn load_release_detail(
         &self,
         release_id: i64,
         include_missing: bool,
@@ -2182,6 +2200,27 @@ fn release_order_sql(sort: SortBy, desc: bool) -> &'static str {
         (SortBy::Added, false) => "r.added_at, r.title_folded",
         (SortBy::Added, true) => "r.added_at DESC, r.title_folded",
     }
+}
+
+fn map_queue_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueEntry> {
+    let idiom_raw: String = row.get(8)?;
+    let length_ms: i64 = row.get(11)?;
+    Ok(QueueEntry {
+        track_id: row.get(0)?,
+        release_id: row.get(1)?,
+        work_id: row.get(2)?,
+        rel_path: row.get(3)?,
+        title: row.get(4)?,
+        artist: row.get(5)?,
+        album_artist: row.get(6)?,
+        album: row.get(7)?,
+        idiom: idiom_raw.parse().unwrap_or(Idiom::Album),
+        disc_number: row.get::<_, Option<i64>>(9)?.map(|v| v as u32),
+        track_number: row.get::<_, Option<i64>>(10)?.map(|v| v as u32),
+        length_ms: length_ms.max(0) as u64,
+        format: row.get(12)?,
+        art_path: row.get(13)?,
+    })
 }
 
 pub fn unix_now_secs() -> i64 {
