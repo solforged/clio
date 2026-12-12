@@ -6,6 +6,10 @@ use crate::tags::{
     TagError, TagFieldDiff, TagPatch, TagSnapshot, compute_head_hash, into_scanned_track,
     read_tags, write_tag_snapshot,
 };
+use lofty::config::WriteOptions;
+use lofty::file::{AudioFile, TaggedFileExt};
+use lofty::picture::PictureType;
+use lofty::probe::Probe;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -82,6 +86,11 @@ pub enum UndoOp {
     ImportCover {
         rel_path: String,
     },
+    /// Takes out the front cover an import embedded into a file it retagged in place (a moved
+    /// or in-place import), which had none before.
+    RemoveEmbeddedCover {
+        rel_path: String,
+    },
     /// Puts the review-queue item an import resolved back to `pending`.
     ReopenReview {
         review_id: i64,
@@ -98,6 +107,7 @@ impl UndoOp {
             Self::SetReleaseAttr { .. } => "set_release_attr",
             Self::ImportTrack { .. } => "import_track",
             Self::ImportCover { .. } => "import_cover",
+            Self::RemoveEmbeddedCover { .. } => "remove_embedded_cover",
             Self::ReopenReview { .. } => "reopen_review",
         }
     }
@@ -761,6 +771,13 @@ pub fn apply_undo(
                     prune_empty_ancestors(path.parent(), root);
                 }
             }
+            UndoOp::RemoveEmbeddedCover { rel_path } => {
+                let abs = root.join(rel_path);
+                if !abs.is_file() {
+                    return Err(OpsError::MissingSource(abs));
+                }
+                remove_front_cover(&abs)?;
+            }
             UndoOp::ReopenReview { review_id } => {
                 store.update_review_status(*review_id, "pending", now)?;
             }
@@ -775,6 +792,40 @@ pub fn apply_undo(
         batch: updated_info,
         reverted_ops: ops.len(),
     })
+}
+
+fn cover_err(path: &Path, err: impl std::error::Error) -> TagError {
+    TagError {
+        path: path.display().to_string(),
+        message: err.to_string(),
+    }
+}
+
+/// Whether `path` carries an embedded front cover.
+pub(crate) fn has_front_cover(path: &Path) -> Result<bool, TagError> {
+    let tagged = Probe::open(path)
+        .map_err(|e| cover_err(path, e))?
+        .read()
+        .map_err(|e| cover_err(path, e))?;
+    Ok(tagged.primary_tag().is_some_and(|tag| {
+        tag.pictures()
+            .iter()
+            .any(|p| p.pic_type() == PictureType::CoverFront)
+    }))
+}
+
+fn remove_front_cover(path: &Path) -> Result<(), TagError> {
+    let mut tagged = Probe::open(path)
+        .map_err(|e| cover_err(path, e))?
+        .read()
+        .map_err(|e| cover_err(path, e))?;
+    let Some(tag) = tagged.primary_tag_mut() else {
+        return Ok(());
+    };
+    tag.remove_picture_type(PictureType::CoverFront);
+    tagged
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|e| cover_err(path, e))
 }
 
 fn refresh_track_from_disk(

@@ -4,7 +4,7 @@ use crate::matcher::{
     score_candidate,
 };
 use crate::model::{CreditRole, Idiom, Provenance, ProvenanceSource, ReleaseDetail, TrackDetail};
-use crate::ops::{AttrEdit, OpsError, UndoOp};
+use crate::ops::{AttrEdit, OpsError, UndoOp, has_front_cover};
 use crate::paths::{PathError, PathOptions, compile_rules, parent_dir, plan_library_paths};
 use crate::provider::acoustid::AcoustIdClient;
 use crate::provider::coverart::CoverArtClient;
@@ -933,6 +933,10 @@ fn commit_matched(
         let tags_before = retags_original(mode)
             .then(|| snapshot_tags(&dest_abs))
             .transpose()?;
+        // An embedded cover can't be restored from the journal, but one that wasn't there
+        // before can be taken out again.
+        let embeds_new_cover =
+            retags_original(mode) && embed_art && cover.is_some() && !has_front_cover(&dest_abs)?;
         write_catalog_tags(
             &dest_abs,
             &candidate.release,
@@ -982,10 +986,13 @@ fn commit_matched(
         {
             undo_ops.push(UndoOp::WriteTags {
                 track_id,
-                rel_path,
+                rel_path: rel_path.clone(),
                 before: Box::new(before),
                 after: Box::new(after),
             });
+        }
+        if embeds_new_cover {
+            undo_ops.push(UndoOp::RemoveEmbeddedCover { rel_path });
         }
     }
 
@@ -2333,6 +2340,50 @@ mod tests {
         );
         assert_eq!(list_reviews(&fx.store, false).unwrap().len(), 1);
         assert!(library_is_empty(&fx));
+        assert_eq!(fs::read_dir(&fx.root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn undoing_a_moved_review_apply_takes_out_the_cover_it_embedded() {
+        let mut fx = queue_review(ImportMode::Move);
+        let cover = fx.source_dir.join("cover.jpg");
+        fs::write(&cover, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap();
+        let (row, mut payload) = load_review_payload(&fx.store, fx.review_id).unwrap();
+        payload.group.local_cover = Some(cover);
+        fx.store
+            .update_review_payload(
+                fx.review_id,
+                &row.reason,
+                row.best_score,
+                &serde_json::to_string(&payload).unwrap(),
+                unix_now_secs(),
+            )
+            .unwrap();
+        let source = fx.source_dir.join("01 terratus.flac");
+        assert!(!has_front_cover(&source).unwrap());
+
+        let summary = apply_review_candidate(
+            &mut fx.store,
+            &fx.config,
+            &fx.root,
+            fx.review_id,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        let landed = fx.store.load_all_present_releases().unwrap()[0].tracks[0]
+            .rel_path
+            .clone();
+        assert!(has_front_cover(&fx.root.join(landed)).unwrap());
+
+        apply_undo(&mut fx.store, &fx.root, summary.batch_id).unwrap();
+
+        assert!(source.is_file());
+        assert!(
+            !has_front_cover(&source).unwrap(),
+            "the file comes back without the cover the import embedded"
+        );
         assert_eq!(fs::read_dir(&fx.root).unwrap().count(), 0);
     }
 
