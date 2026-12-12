@@ -1,0 +1,18 @@
+# Rust project toolchain (stable rustc/cargo, rust-analyzer, and mr-boxington).
+
+[tools]
+mr-boxington = "latest"
+rust = { version = "stable", mr_boxington = true }
+rust-analyzer = "latest"
+
+[tasks.fmt]
+description = "Format Rust source with rustfmt"
+run = "cargo fmt"
+
+[tasks.lint]
+description = "Run clippy with warnings denied"
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run cargo test"
+run = "cargo test"

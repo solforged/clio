@@ -1,0 +1,15 @@
+# Build artifacts
+/target/
+
+# Local SQLite databases and runtime sockets
+*.db
+*.db-wal
+*.db-shm
+*.sock
+
+# Personal deferred roadmap (intentionally local)
+TODO.md
+
+# OS / editor clutter
+.DS_Store
+Thumbs.db

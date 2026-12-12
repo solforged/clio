@@ -1,0 +1,13 @@
+schema = 1
+id = "clio"
+name = "Clio"
+version = "0.1.0"
+description = "Control Clio playback, browse your music library, and view Now Playing in Tern."
+icon = "play"
+host = "host.luau"
+window = "window.luau"
+
+[[blocks]]
+id = "player"
+title = "Clio Player"
+icon = "play"
