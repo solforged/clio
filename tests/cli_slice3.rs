@@ -134,4 +134,36 @@ fn cli_import_review_and_undo_end_to_end() {
         .unwrap();
     let rows: serde_json::Value = serde_json::from_slice(&ls.stdout).unwrap();
     assert!(rows.as_array().unwrap().is_empty());
+
+    // 5. The undone import put its review item back in the queue.
+    let list = Command::new(bin)
+        .args(base)
+        .args(["--json", "review", "--list"])
+        .output()
+        .unwrap();
+    assert!(list.status.success());
+    let items: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(items.as_array().unwrap().len(), 1);
+    assert_eq!(items[0]["id"], review_id);
+    assert_eq!(items[0]["status"], "pending");
+
+    // 6. ...and it applies again.
+    let again = Command::new(bin)
+        .args(base)
+        .args(["--json", "review", "--as-is", &review_id.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    assert!(dest.is_file());
+    let list = Command::new(bin)
+        .args(base)
+        .args(["--json", "review", "--list"])
+        .output()
+        .unwrap();
+    let items: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    assert!(items.as_array().unwrap().is_empty());
 }

@@ -82,6 +82,10 @@ pub enum UndoOp {
     ImportCover {
         rel_path: String,
     },
+    /// Puts the review-queue item an import resolved back to `pending`.
+    ReopenReview {
+        review_id: i64,
+    },
 }
 
 impl UndoOp {
@@ -94,6 +98,7 @@ impl UndoOp {
             Self::SetReleaseAttr { .. } => "set_release_attr",
             Self::ImportTrack { .. } => "import_track",
             Self::ImportCover { .. } => "import_cover",
+            Self::ReopenReview { .. } => "reopen_review",
         }
     }
 }
@@ -755,6 +760,9 @@ pub fn apply_undo(
                     fs::remove_file(&path)?;
                     prune_empty_ancestors(path.parent(), root);
                 }
+            }
+            UndoOp::ReopenReview { review_id } => {
+                store.update_review_status(*review_id, "pending", now)?;
             }
         }
     }

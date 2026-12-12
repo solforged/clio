@@ -3,23 +3,25 @@ use crate::matcher::{
     IncomingFileSummary, IncomingGroup, MatchCandidate, MatchDecision, decide_match,
     score_candidate,
 };
-use crate::model::{Idiom, Provenance, ProvenanceSource, ReleaseDetail, TrackDetail};
+use crate::model::{CreditRole, Idiom, Provenance, ProvenanceSource, ReleaseDetail, TrackDetail};
 use crate::ops::{AttrEdit, OpsError, UndoOp};
 use crate::paths::{PathError, PathOptions, compile_rules, parent_dir, plan_library_paths};
 use crate::provider::acoustid::AcoustIdClient;
 use crate::provider::coverart::CoverArtClient;
 use crate::provider::fingerprint::fingerprint_file;
 use crate::provider::musicbrainz::MusicBrainzClient;
-use crate::provider::{CatalogRelease, CoverArt, HttpTransport, MetadataProvider, ProviderError};
+use crate::provider::{
+    CatalogRelease, CatalogTrack, CoverArt, HttpTransport, MetadataProvider, ProviderError,
+};
 use crate::store::{ReviewRow, Store, StoreError, unix_now_secs};
 use crate::tags::{
-    TagError, compute_head_hash, cover_priority, into_scanned_track, is_audio_path, read_tags,
-    write_catalog_tags,
+    TagError, TagFieldDiff, TagSnapshot, compute_head_hash, cover_priority, into_scanned_track,
+    is_audio_path, read_tags, write_catalog_tags,
 };
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -48,6 +50,8 @@ pub enum ImportError {
     ReviewNotFound(i64),
     #[error("review item #{0} is not pending (status: {1})")]
     ReviewNotPending(i64, String),
+    #[error("review item #{0} is not skipped (status: {1})")]
+    ReviewNotSkipped(i64, String),
     #[error("candidate #{0} out of range (only {1} available)")]
     CandidateOutOfRange(usize, usize),
     #[error("musicbrainz release `{0}` not found")]
@@ -246,7 +250,15 @@ pub fn import_paths(
                     batch_id: None,
                 });
             } else {
-                match commit_as_is(store, config, root, &group, opts.mode, &extra_attr_pairs) {
+                match commit_as_is(
+                    store,
+                    config,
+                    root,
+                    &group,
+                    opts.mode,
+                    &extra_attr_pairs,
+                    None,
+                ) {
                     Ok(summary) => imported.push(summary),
                     Err(e) => errors.push(format!("{}: {e}", group.source_dir.display())),
                 }
@@ -300,6 +312,7 @@ pub fn import_paths(
                         opts.embed_art,
                         &extra_attr_pairs,
                         http,
+                        None,
                     ) {
                         Ok(summary) => imported.push(summary),
                         Err(e) => errors.push(format!("{}: {e}", group.source_dir.display())),
@@ -418,8 +431,7 @@ pub fn apply_review_candidate(
         ));
     };
 
-    let mut attrs = payload.extra_attrs.clone();
-    attrs.extend_from_slice(extra_attrs);
+    let attrs = merge_attrs(&payload.extra_attrs, extra_attrs);
 
     let summary = commit_matched(
         store,
@@ -432,6 +444,7 @@ pub fn apply_review_candidate(
         config.library.embed_art,
         &attrs,
         http,
+        Some(review_id),
     )?;
     store.update_review_status(review_id, "applied", unix_now_secs())?;
     Ok(summary)
@@ -448,10 +461,17 @@ pub fn apply_review_as_is(
     if row.status != "pending" {
         return Err(ImportError::ReviewNotPending(review_id, row.status));
     }
-    let mut attrs = payload.extra_attrs.clone();
-    attrs.extend_from_slice(extra_attrs);
+    let attrs = merge_attrs(&payload.extra_attrs, extra_attrs);
 
-    let summary = commit_as_is(store, config, root, &payload.group, payload.mode, &attrs)?;
+    let summary = commit_as_is(
+        store,
+        config,
+        root,
+        &payload.group,
+        payload.mode,
+        &attrs,
+        Some(review_id),
+    )?;
     store.update_review_status(review_id, "applied", unix_now_secs())?;
     Ok(summary)
 }
@@ -490,6 +510,31 @@ pub fn skip_review_item(store: &mut Store, review_id: i64) -> Result<(), ImportE
     }
     store.update_review_status(review_id, "skipped", unix_now_secs())?;
     Ok(())
+}
+
+/// Puts a skipped review item back in the queue.
+pub fn reopen_review_item(store: &mut Store, review_id: i64) -> Result<(), ImportError> {
+    let row = store
+        .load_review_item(review_id)?
+        .ok_or(ImportError::ReviewNotFound(review_id))?;
+    if row.status != "skipped" {
+        return Err(ImportError::ReviewNotSkipped(review_id, row.status));
+    }
+    store.update_review_status(review_id, "pending", unix_now_secs())?;
+    Ok(())
+}
+
+/// Release attributes for an import: the review item's own, then the session's. One value per
+/// key (case-insensitive); the later one wins and the earlier spelling and position stay.
+pub fn merge_attrs(base: &[(String, String)], extra: &[(String, String)]) -> Vec<(String, String)> {
+    let mut merged: Vec<(String, String)> = Vec::with_capacity(base.len() + extra.len());
+    for (key, value) in base.iter().chain(extra) {
+        match merged.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            Some(slot) => slot.1.clone_from(value),
+            None => merged.push((key.clone(), value.clone())),
+        }
+    }
+    merged
 }
 
 fn fetch_candidates(
@@ -568,32 +613,21 @@ fn fetch_candidates(
     Ok(scored)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn commit_matched(
-    store: &mut Store,
-    config: &Config,
-    root: &Path,
+/// Release-level attributes as stored: lowercase keys, the later value of a key wins.
+fn release_attrs(extra_attrs: &[(String, String)]) -> BTreeMap<String, String> {
+    extra_attrs
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect()
+}
+
+/// The release `candidate` would become: its mapped tracks, numbered -1, -2, … in mapping order.
+fn synth_matched_release(
     group: &IncomingGroup,
     candidate: &MatchCandidate,
-    mode: ImportMode,
-    fetch_art: bool,
-    embed_art: bool,
-    extra_attrs: &[(String, String)],
-    http: Option<&dyn HttpTransport>,
-) -> Result<ImportedReleaseSummary, ImportError> {
-    let cover = resolve_cover_art(
-        group,
-        Some(&candidate.release.mb_release_id),
-        fetch_art,
-        http,
-    );
-
-    // Build synthetic ReleaseDetail to compute canonical destinations via the shared path engine.
-    let mut r_attrs = BTreeMap::new();
-    for (k, v) in extra_attrs {
-        r_attrs.insert(k.to_ascii_lowercase(), v.clone());
-    }
-    let idiom = infer_release_idiom(&candidate.release, &r_attrs);
+    r_attrs: &BTreeMap<String, String>,
+) -> ReleaseDetail {
+    let idiom = infer_release_idiom(&candidate.release, r_attrs);
     let synth_tracks: Vec<TrackDetail> = candidate
         .mappings
         .iter()
@@ -648,7 +682,7 @@ fn commit_matched(
         })
         .collect();
 
-    let synth_release = ReleaseDetail {
+    ReleaseDetail {
         id: -1,
         title: candidate.release.title.clone(),
         album_artist: candidate.release.album_artist.clone(),
@@ -666,113 +700,12 @@ fn commit_matched(
         },
         attrs: r_attrs.clone(),
         tracks: synth_tracks,
-    };
-
-    let mut all_releases = store.load_all_present_releases()?;
-    all_releases.push(synth_release);
-    let rules = compile_rules(&config.effective_path_rules())?;
-    let path_opts = PathOptions {
-        asciify: config.library.asciify_paths,
-        per_disc_numbering: config.library.per_disc_numbering,
-    };
-    let planned_paths = plan_library_paths(&all_releases, &rules, path_opts)?;
-
-    let now = unix_now_secs();
-    let mut undo_ops: Vec<UndoOp> = Vec::new();
-    let mut release_ids = HashSet::new();
-    let mut dest_dir_sample = String::new();
-    let mut wrote_cover_dirs: HashSet<String> = HashSet::new();
-
-    for (i, mapping) in candidate.mappings.iter().enumerate() {
-        let inc = &group.files[mapping.incoming_index];
-        let cat = &candidate.release.tracks[mapping.catalog_index];
-        let synth_id = -((i as i64) + 1);
-        let rel_path = compute_dest_rel_path(mode, root, &inc.abs_path, &planned_paths[&synth_id])?;
-        let dest_abs = root.join(&rel_path);
-
-        place_incoming_file(mode, &inc.abs_path, &dest_abs)?;
-        write_catalog_tags(
-            &dest_abs,
-            &candidate.release,
-            cat,
-            inc.acoustid_id.as_deref(),
-            cover.as_ref(),
-            embed_art,
-        )?;
-
-        let dest_dir = parent_dir(&rel_path).to_string();
-        if dest_dir_sample.is_empty() {
-            dest_dir_sample = dest_dir.clone();
-        }
-        let art_rel = write_folder_cover(
-            root,
-            &dest_dir,
-            &config.library.art_filename,
-            cover.as_ref(),
-            &mut wrote_cover_dirs,
-            &mut undo_ops,
-        )?;
-
-        let (track_id, release_id) = index_placed_file(
-            store,
-            &dest_abs,
-            rel_path.clone(),
-            art_rel,
-            candidate.release.source,
-            Some(candidate.score),
-            now,
-        )?;
-        release_ids.insert(release_id);
-        undo_ops.push(UndoOp::ImportTrack {
-            track_id,
-            rel_path,
-            source_path: Some(inc.abs_path.display().to_string()),
-            was_moved: mode == ImportMode::Move,
-            in_place: mode == ImportMode::InPlace,
-        });
     }
-
-    for release_id in release_ids {
-        for (k, v) in &r_attrs {
-            store.set_release_attr(release_id, k, v)?;
-        }
-    }
-
-    let serialized = serialize_ops(&undo_ops)?;
-    let summary_text = format!(
-        "import {} — {} ({} track(s))",
-        candidate.release.album_artist,
-        candidate.release.title,
-        candidate.mappings.len()
-    );
-    let batch_id = store.record_undo_batch("import", &summary_text, &serialized, now)?;
-
-    Ok(ImportedReleaseSummary {
-        source_dir: group.source_dir.clone(),
-        release_title: candidate.release.title.clone(),
-        album_artist: candidate.release.album_artist.clone(),
-        provenance: candidate.release.source,
-        score: Some(candidate.score),
-        track_count: candidate.mappings.len(),
-        dest_dir: dest_dir_sample,
-        batch_id: Some(batch_id),
-    })
 }
 
-fn commit_as_is(
-    store: &mut Store,
-    config: &Config,
-    root: &Path,
-    group: &IncomingGroup,
-    mode: ImportMode,
-    extra_attrs: &[(String, String)],
-) -> Result<ImportedReleaseSummary, ImportError> {
-    let cover = resolve_cover_art(group, None, false, None);
-    let mut r_attrs = BTreeMap::new();
-    for (k, v) in extra_attrs {
-        r_attrs.insert(k.to_ascii_lowercase(), v.clone());
-    }
-
+/// The release an as-is import would create from the group's own tags: one track per incoming
+/// file, numbered -1, -2, … in file order.
+fn synth_as_is_release(group: &IncomingGroup, r_attrs: &BTreeMap<String, String>) -> ReleaseDetail {
     let album_title = group
         .majority_album()
         .unwrap_or_else(|| "Unknown Album".to_string());
@@ -838,10 +771,10 @@ fn commit_as_is(
         Idiom::Album
     };
 
-    let synth_release = ReleaseDetail {
+    ReleaseDetail {
         id: -1,
-        title: album_title.clone(),
-        album_artist: album_artist.clone(),
+        title: album_title,
+        album_artist,
         year: group.files.iter().find_map(|f| f.year),
         original_year: None,
         idiom,
@@ -856,26 +789,263 @@ fn commit_as_is(
         },
         attrs: r_attrs.clone(),
         tracks: synth_tracks,
-    };
+    }
+}
 
-    let mut all_releases = store.load_all_present_releases()?;
-    all_releases.push(synth_release);
+/// Runs the shared path engine over `library` plus `synth` and returns the relative destination
+/// of each synthetic track by id. `library` is left as it was.
+fn plan_synthetic_paths(
+    library: &mut Vec<ReleaseDetail>,
+    synth: ReleaseDetail,
+    config: &Config,
+) -> Result<HashMap<i64, String>, ImportError> {
     let rules = compile_rules(&config.effective_path_rules())?;
     let path_opts = PathOptions {
         asciify: config.library.asciify_paths,
         per_disc_numbering: config.library.per_disc_numbering,
     };
-    let planned_paths = plan_library_paths(&all_releases, &rules, path_opts)?;
+    library.push(synth);
+    let planned = plan_library_paths(library, &rules, path_opts);
+    library.pop();
+    Ok(planned?)
+}
+
+/// Where each of `candidate`'s mappings lands under `root`, in mapping order.
+fn matched_destinations(
+    library: &mut Vec<ReleaseDetail>,
+    config: &Config,
+    root: &Path,
+    group: &IncomingGroup,
+    candidate: &MatchCandidate,
+    mode: ImportMode,
+    r_attrs: &BTreeMap<String, String>,
+) -> Result<Vec<String>, ImportError> {
+    let synth = synth_matched_release(group, candidate, r_attrs);
+    let planned = plan_synthetic_paths(library, synth, config)?;
+    candidate
+        .mappings
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let inc = &group.files[m.incoming_index];
+            compute_dest_rel_path(mode, root, &inc.abs_path, &planned[&-((i as i64) + 1)])
+        })
+        .collect()
+}
+
+/// Where each incoming file lands under `root` when imported with its own tags, in file order.
+fn as_is_destinations(
+    library: &mut Vec<ReleaseDetail>,
+    config: &Config,
+    root: &Path,
+    group: &IncomingGroup,
+    mode: ImportMode,
+    r_attrs: &BTreeMap<String, String>,
+) -> Result<Vec<String>, ImportError> {
+    let synth = synth_as_is_release(group, r_attrs);
+    let planned = plan_synthetic_paths(library, synth, config)?;
+    group
+        .files
+        .iter()
+        .enumerate()
+        .map(|(i, inc)| {
+            compute_dest_rel_path(mode, root, &inc.abs_path, &planned[&-((i as i64) + 1)])
+        })
+        .collect()
+}
+
+/// Whether the import writes tags into the user's only copy of the file, so undo must put the
+/// old tags back (a reflink or copy leaves the original untouched and undo deletes the copy).
+const fn retags_original(mode: ImportMode) -> bool {
+    matches!(mode, ImportMode::Move | ImportMode::InPlace)
+}
+
+fn snapshot_tags(path: &Path) -> Result<TagSnapshot, ImportError> {
+    Ok(TagSnapshot::from_raw(&read_tags(path)?))
+}
+
+/// Sets `attrs` on a release, journaling each change so undo restores what was there before.
+fn set_release_attrs(
+    store: &Store,
+    release_id: i64,
+    attrs: &BTreeMap<String, String>,
+    undo_ops: &mut Vec<UndoOp>,
+) -> Result<(), ImportError> {
+    for (key, value) in attrs {
+        let before = store.get_release_attr(release_id, key)?;
+        if before.as_deref() == Some(value.as_str()) {
+            continue;
+        }
+        store.set_release_attr(release_id, key, value)?;
+        undo_ops.push(UndoOp::SetReleaseAttr {
+            release_id,
+            key: key.clone(),
+            before,
+            after: Some(value.clone()),
+        });
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_matched(
+    store: &mut Store,
+    config: &Config,
+    root: &Path,
+    group: &IncomingGroup,
+    candidate: &MatchCandidate,
+    mode: ImportMode,
+    fetch_art: bool,
+    embed_art: bool,
+    extra_attrs: &[(String, String)],
+    http: Option<&dyn HttpTransport>,
+    resolves_review: Option<i64>,
+) -> Result<ImportedReleaseSummary, ImportError> {
+    let cover = resolve_cover_art(
+        group,
+        Some(&candidate.release.mb_release_id),
+        fetch_art,
+        http,
+    );
+
+    let r_attrs = release_attrs(extra_attrs);
+    let mut library = store.load_all_present_releases()?;
+    let rel_paths =
+        matched_destinations(&mut library, config, root, group, candidate, mode, &r_attrs)?;
 
     let now = unix_now_secs();
-    let mut undo_ops: Vec<UndoOp> = Vec::new();
-    let mut release_ids = HashSet::new();
+    // Undo runs the journal backwards: recorded first, the review item reopens last, once the
+    // files and rows of the import are back where they were.
+    let mut undo_ops: Vec<UndoOp> = resolves_review
+        .map(|review_id| UndoOp::ReopenReview { review_id })
+        .into_iter()
+        .collect();
+    let mut release_ids = BTreeSet::new();
+    let mut dest_dir_sample = String::new();
+    let mut wrote_cover_dirs: HashSet<String> = HashSet::new();
+
+    for (mapping, rel_path) in candidate.mappings.iter().zip(rel_paths) {
+        let inc = &group.files[mapping.incoming_index];
+        let cat = &candidate.release.tracks[mapping.catalog_index];
+        let dest_abs = root.join(&rel_path);
+
+        place_incoming_file(mode, &inc.abs_path, &dest_abs)?;
+        let tags_before = retags_original(mode)
+            .then(|| snapshot_tags(&dest_abs))
+            .transpose()?;
+        write_catalog_tags(
+            &dest_abs,
+            &candidate.release,
+            cat,
+            inc.acoustid_id.as_deref(),
+            cover.as_ref(),
+            embed_art,
+        )?;
+        let tag_edit = match tags_before {
+            Some(before) => Some((before, snapshot_tags(&dest_abs)?)),
+            None => None,
+        };
+
+        let dest_dir = parent_dir(&rel_path).to_string();
+        if dest_dir_sample.is_empty() {
+            dest_dir_sample = dest_dir.clone();
+        }
+        let art_rel = write_folder_cover(
+            root,
+            &dest_dir,
+            &config.library.art_filename,
+            cover.as_ref(),
+            &mut wrote_cover_dirs,
+            &mut undo_ops,
+        )?;
+
+        let (track_id, release_id) = index_placed_file(
+            store,
+            &dest_abs,
+            rel_path.clone(),
+            art_rel,
+            candidate.release.source,
+            Some(candidate.score),
+            now,
+        )?;
+        release_ids.insert(release_id);
+        undo_ops.push(UndoOp::ImportTrack {
+            track_id,
+            rel_path: rel_path.clone(),
+            source_path: Some(inc.abs_path.display().to_string()),
+            was_moved: mode == ImportMode::Move,
+            in_place: mode == ImportMode::InPlace,
+        });
+        // After the import op, so undo restores the tags while the file is still in the library.
+        if let Some((before, after)) = tag_edit
+            && before != after
+        {
+            undo_ops.push(UndoOp::WriteTags {
+                track_id,
+                rel_path,
+                before: Box::new(before),
+                after: Box::new(after),
+            });
+        }
+    }
+
+    for release_id in release_ids {
+        set_release_attrs(store, release_id, &r_attrs, &mut undo_ops)?;
+    }
+
+    let serialized = serialize_ops(&undo_ops)?;
+    let summary_text = format!(
+        "import {} — {} ({} track(s))",
+        candidate.release.album_artist,
+        candidate.release.title,
+        candidate.mappings.len()
+    );
+    let batch_id = store.record_undo_batch("import", &summary_text, &serialized, now)?;
+
+    Ok(ImportedReleaseSummary {
+        source_dir: group.source_dir.clone(),
+        release_title: candidate.release.title.clone(),
+        album_artist: candidate.release.album_artist.clone(),
+        provenance: candidate.release.source,
+        score: Some(candidate.score),
+        track_count: candidate.mappings.len(),
+        dest_dir: dest_dir_sample,
+        batch_id: Some(batch_id),
+    })
+}
+
+fn commit_as_is(
+    store: &mut Store,
+    config: &Config,
+    root: &Path,
+    group: &IncomingGroup,
+    mode: ImportMode,
+    extra_attrs: &[(String, String)],
+    resolves_review: Option<i64>,
+) -> Result<ImportedReleaseSummary, ImportError> {
+    let cover = resolve_cover_art(group, None, false, None);
+    let r_attrs = release_attrs(extra_attrs);
+    let album_title = group
+        .majority_album()
+        .unwrap_or_else(|| "Unknown Album".to_string());
+    let album_artist = group
+        .majority_album_artist()
+        .unwrap_or_else(|| "Unknown Artist".to_string());
+
+    let mut library = store.load_all_present_releases()?;
+    let rel_paths = as_is_destinations(&mut library, config, root, group, mode, &r_attrs)?;
+
+    let now = unix_now_secs();
+    // Recorded first so undo, which runs backwards, reopens the review item last.
+    let mut undo_ops: Vec<UndoOp> = resolves_review
+        .map(|review_id| UndoOp::ReopenReview { review_id })
+        .into_iter()
+        .collect();
+    let mut release_ids = BTreeSet::new();
     let mut dest_dir_sample = String::new();
     let mut wrote_cover_dirs = HashSet::new();
 
-    for (i, inc) in group.files.iter().enumerate() {
-        let synth_id = -((i as i64) + 1);
-        let rel_path = compute_dest_rel_path(mode, root, &inc.abs_path, &planned_paths[&synth_id])?;
+    for (inc, rel_path) in group.files.iter().zip(rel_paths) {
         let dest_abs = root.join(&rel_path);
         place_incoming_file(mode, &inc.abs_path, &dest_abs)?;
 
@@ -912,9 +1082,7 @@ fn commit_as_is(
     }
 
     for release_id in release_ids {
-        for (k, v) in &r_attrs {
-            store.set_release_attr(release_id, k, v)?;
-        }
+        set_release_attrs(store, release_id, &r_attrs, &mut undo_ops)?;
     }
 
     let serialized = serialize_ops(&undo_ops)?;
@@ -934,6 +1102,302 @@ fn commit_as_is(
         dest_dir: dest_dir_sample,
         batch_id: Some(batch_id),
     })
+}
+
+/// How applying a review choice treats one incoming file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedFile {
+    /// Where the file lands; `None` when the choice leaves it behind (no track of the release
+    /// pairs with it).
+    pub dest: Option<PlannedDest>,
+    /// The tag fields the import rewrites, changed ones only. Empty for as-is imports, which
+    /// keep every tag.
+    pub tag_changes: Vec<TagFieldDiff>,
+    /// Why the file's current tags could not be read, so `tag_changes` is unknown.
+    pub unreadable: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedDest {
+    /// Path under the library root.
+    pub rel_path: String,
+    /// A file already sits there and the import replaces it.
+    pub replaces: bool,
+}
+
+/// What applying a review choice would do, worked out without touching disk or database. The
+/// destinations come from the planner `commit_matched` and `commit_as_is` run, so a preview
+/// cannot drift from the import.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportPlan {
+    pub mode: ImportMode,
+    /// One entry per incoming file, in the group's order.
+    pub files: Vec<PlannedFile>,
+}
+
+/// Tag changes grouped for reading: what every written file gets alike, then what is left per
+/// file.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TagChangeSummary {
+    /// Changes identical on every written file (empty unless two or more files are written).
+    pub shared: Vec<TagFieldDiff>,
+    /// How many files `shared` covers.
+    pub shared_files: usize,
+    /// Each file's remaining changes as (index into the group's files, changes).
+    pub per_file: Vec<(usize, Vec<TagFieldDiff>)>,
+}
+
+impl ImportPlan {
+    /// The folder the first written file lands in, as the import summary reports it.
+    pub fn dest_dir(&self) -> Option<&str> {
+        self.files
+            .iter()
+            .find_map(|f| f.dest.as_ref())
+            .map(|d| parent_dir(&d.rel_path))
+    }
+
+    pub fn tag_change_summary(&self) -> TagChangeSummary {
+        let written: Vec<(usize, &PlannedFile)> = self
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.dest.is_some() && f.unreadable.is_none())
+            .collect();
+        let shared: Vec<TagFieldDiff> = match written.split_first() {
+            Some(((_, first), rest)) if !rest.is_empty() => first
+                .tag_changes
+                .iter()
+                .filter(|change| rest.iter().all(|(_, f)| f.tag_changes.contains(change)))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
+        };
+        let shared_files = if shared.is_empty() { 0 } else { written.len() };
+        let per_file = written
+            .iter()
+            .filter_map(|(i, f)| {
+                let own: Vec<TagFieldDiff> = f
+                    .tag_changes
+                    .iter()
+                    .filter(|c| !shared.contains(c))
+                    .cloned()
+                    .collect();
+                (!own.is_empty()).then_some((*i, own))
+            })
+            .collect();
+        TagChangeSummary {
+            shared,
+            shared_files,
+            per_file,
+        }
+    }
+}
+
+/// The tags currently on disk for an incoming group's files, in the group's order; a file that
+/// cannot be read carries why instead.
+pub struct IncomingTags(Vec<Result<TagSnapshot, String>>);
+
+impl IncomingTags {
+    pub fn read(group: &IncomingGroup) -> Self {
+        Self(
+            group
+                .files
+                .iter()
+                .map(|f| {
+                    snapshot_tags(&f.abs_path).map_err(|e| match e {
+                        ImportError::Tag(t) => t.message,
+                        other => other.to_string(),
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+fn planned_dest(root: &Path, mode: ImportMode, rel_path: String) -> PlannedDest {
+    let replaces = mode != ImportMode::InPlace && root.join(&rel_path).exists();
+    PlannedDest { rel_path, replaces }
+}
+
+/// Plans applying `payload.candidates[candidate_index]`. `library` is the present releases
+/// (`Store::load_all_present_releases`); it is borrowed mutably to avoid copying it and comes
+/// back unchanged.
+pub fn plan_candidate_import(
+    library: &mut Vec<ReleaseDetail>,
+    config: &Config,
+    root: &Path,
+    payload: &ReviewItemPayload,
+    candidate_index: usize,
+    extra_attrs: &[(String, String)],
+    current_tags: &IncomingTags,
+) -> Result<ImportPlan, ImportError> {
+    let Some(candidate) = payload.candidates.get(candidate_index) else {
+        return Err(ImportError::CandidateOutOfRange(
+            candidate_index + 1,
+            payload.candidates.len(),
+        ));
+    };
+    let r_attrs = release_attrs(&merge_attrs(&payload.extra_attrs, extra_attrs));
+    let rel_paths = matched_destinations(
+        library,
+        config,
+        root,
+        &payload.group,
+        candidate,
+        payload.mode,
+        &r_attrs,
+    )?;
+
+    let mut files: Vec<PlannedFile> = payload
+        .group
+        .files
+        .iter()
+        .map(|_| PlannedFile {
+            dest: None,
+            tag_changes: Vec::new(),
+            unreadable: None,
+        })
+        .collect();
+    for (mapping, rel_path) in candidate.mappings.iter().zip(rel_paths) {
+        let planned = &mut files[mapping.incoming_index];
+        planned.dest = Some(planned_dest(root, payload.mode, rel_path));
+        let track = &candidate.release.tracks[mapping.catalog_index];
+        let ext = payload.group.files[mapping.incoming_index]
+            .abs_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        match &current_tags.0[mapping.incoming_index] {
+            Ok(before) => {
+                planned.tag_changes = catalog_tag_changes(before, &candidate.release, track, ext);
+            }
+            Err(why) => planned.unreadable = Some(why.clone()),
+        }
+    }
+    Ok(ImportPlan {
+        mode: payload.mode,
+        files,
+    })
+}
+
+/// Plans importing the group with its own tags.
+pub fn plan_as_is_import(
+    library: &mut Vec<ReleaseDetail>,
+    config: &Config,
+    root: &Path,
+    payload: &ReviewItemPayload,
+    extra_attrs: &[(String, String)],
+) -> Result<ImportPlan, ImportError> {
+    let r_attrs = release_attrs(&merge_attrs(&payload.extra_attrs, extra_attrs));
+    let rel_paths = as_is_destinations(
+        library,
+        config,
+        root,
+        &payload.group,
+        payload.mode,
+        &r_attrs,
+    )?;
+    let files = rel_paths
+        .into_iter()
+        .map(|rel_path| PlannedFile {
+            dest: Some(planned_dest(root, payload.mode, rel_path)),
+            tag_changes: Vec::new(),
+            unreadable: None,
+        })
+        .collect();
+    Ok(ImportPlan {
+        mode: payload.mode,
+        files,
+    })
+}
+
+/// The tag fields `write_catalog_tags` changes on a file now tagged `before`, as (before,
+/// after) pairs of changed fields only. `file_ext` is the file's extension: only Vorbis-style
+/// files take the work composer. A test writes a real file and compares, so the two stay in
+/// step.
+pub fn catalog_tag_changes(
+    before: &TagSnapshot,
+    release: &CatalogRelease,
+    track: &CatalogTrack,
+    file_ext: &str,
+) -> Vec<TagFieldDiff> {
+    TagSnapshot::diff(
+        before,
+        &catalog_tags_after(before, release, track, file_ext),
+    )
+}
+
+fn catalog_tags_after(
+    before: &TagSnapshot,
+    release: &CatalogRelease,
+    track: &CatalogTrack,
+    file_ext: &str,
+) -> TagSnapshot {
+    // `set_or_remove_text` trims and drops empty values.
+    let text = |s: &str| {
+        let s = s.trim();
+        (!s.is_empty()).then(|| s.to_string())
+    };
+    let mut after = before.clone();
+    after.title = Some(track.title.clone());
+    after.artist = text(&track.artist);
+    after.album_artist = text(&release.album_artist);
+    after.album = Some(release.title.clone());
+    after.track_number = Some(track.track_number);
+    after.track_total = Some(track.track_total);
+    after.disc_number = Some(track.disc_number);
+    after.disc_total = Some(track.disc_total);
+    if let Some(year) = release.year {
+        after.year = Some(year);
+    }
+    if let Some(year) = release.original_year {
+        after.original_year = Some(year);
+    }
+    if let Some(label) = &release.label {
+        after.label = text(label);
+    }
+    if let Some(number) = &release.catalog_number {
+        after.catalog_number = text(number);
+    }
+    if let Some(isrc) = &track.isrc {
+        after.isrc = text(isrc);
+    }
+    if let Some(work) = &track.work {
+        after.work = text(work);
+    }
+    let credited = |role: CreditRole| -> Option<String> {
+        let names: Vec<String> = track
+            .credits
+            .iter()
+            .filter(|c| c.role == role)
+            .map(|c| match &c.instrument {
+                Some(inst) => format!("{} ({inst})", c.name),
+                None => c.name.clone(),
+            })
+            .collect();
+        (!names.is_empty()).then(|| names.join("; "))
+    };
+    for (role, field) in [
+        (CreditRole::Composer, &mut after.composer),
+        (CreditRole::Conductor, &mut after.conductor),
+        (CreditRole::Arranger, &mut after.arranger),
+        (CreditRole::Lyricist, &mut after.lyricist),
+        (CreditRole::Producer, &mut after.producer),
+        (CreditRole::Engineer, &mut after.engineer),
+    ] {
+        if let Some(names) = credited(role) {
+            *field = Some(names);
+        }
+    }
+    if let Some(composer) = &track.work_composer
+        && matches!(
+            file_ext.to_ascii_lowercase().as_str(),
+            "flac" | "ogg" | "oga" | "opus" | "spx"
+        )
+    {
+        after.original_composer = Some(composer.clone());
+    }
+    after
 }
 
 struct DiscoveredGroup {
@@ -1375,5 +1839,541 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn incoming_group(dir: &Path, names: &[&str]) -> IncomingGroup {
+        let files = names
+            .iter()
+            .map(|name| {
+                let abs_path = dir.join(name);
+                let raw = read_tags(&abs_path).unwrap();
+                IncomingFileSummary {
+                    abs_path,
+                    file_name: (*name).to_string(),
+                    title: raw.title,
+                    artist: raw.artist,
+                    album: raw.album,
+                    album_artist: raw.album_artist,
+                    disc_number: raw.disc_number,
+                    track_number: raw.track_number,
+                    year: raw.year,
+                    length_ms: raw.length_ms,
+                    mb_release_id: None,
+                    mb_recording_id: None,
+                    acoustid_id: None,
+                    fingerprint: None,
+                }
+            })
+            .collect();
+        IncomingGroup {
+            source_dir: dir.to_path_buf(),
+            files,
+            local_cover: None,
+        }
+    }
+
+    fn catalog_track(number: u32, title: &str) -> CatalogTrack {
+        CatalogTrack {
+            disc_number: 1,
+            disc_total: 1,
+            track_number: number,
+            track_total: 2,
+            title: title.to_string(),
+            artist: "Justin E. Bell".to_string(),
+            artists: vec!["Justin E. Bell".to_string()],
+            mb_artist_ids: Vec::new(),
+            length_ms: Some(90_000),
+            mb_recording_id: None,
+            mb_track_id: None,
+            work: None,
+            mb_work_id: None,
+            work_composer: None,
+            isrc: None,
+            credits: Vec::new(),
+        }
+    }
+
+    fn catalog_release(tracks: Vec<CatalogTrack>) -> CatalogRelease {
+        CatalogRelease {
+            mb_release_id: "mb-tyranny-1".to_string(),
+            mb_release_group_id: Some("rg-1".to_string()),
+            title: "Tyranny (Original Soundtrack)".to_string(),
+            album_artist: "Justin E. Bell".to_string(),
+            album_artists: vec!["Justin E. Bell".to_string()],
+            mb_album_artist_ids: Vec::new(),
+            year: Some(2016),
+            original_year: Some(2016),
+            label: Some("Obsidian".to_string()),
+            catalog_number: Some("OBS-01".to_string()),
+            country: None,
+            idiom_hint: None,
+            tracks,
+            source: ProvenanceSource::MusicBrainz,
+        }
+    }
+
+    struct QueuedReview {
+        _dir: TempDir,
+        root: PathBuf,
+        source_dir: PathBuf,
+        config: Config,
+        store: Store,
+        review_id: i64,
+    }
+
+    /// A two-track release waiting in the review queue with one candidate that pairs both
+    /// files. In-place items live inside the library, the others outside it.
+    fn queue_review(mode: ImportMode) -> QueuedReview {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("library");
+        let source_dir = if mode == ImportMode::InPlace {
+            root.join("inbox/tyranny")
+        } else {
+            dir.path().join("incoming/tyranny")
+        };
+        fs::create_dir_all(&root).unwrap();
+        make_incoming_flac(
+            &source_dir.join("01 terratus.flac"),
+            "terratus",
+            "justin bell",
+            "tyranny",
+            1,
+        );
+        make_incoming_flac(
+            &source_dir.join("02 second.flac"),
+            "second",
+            "justin bell",
+            "tyranny",
+            2,
+        );
+        let group = incoming_group(&source_dir, &["01 terratus.flac", "02 second.flac"]);
+        let release = catalog_release(vec![
+            catalog_track(1, "Terratus"),
+            catalog_track(2, "Second"),
+        ]);
+        let candidate = score_candidate(&group, release);
+        assert_eq!(candidate.mappings.len(), 2, "both files pair");
+        let payload = ReviewItemPayload {
+            group,
+            candidates: vec![candidate],
+            mode,
+            extra_attrs: Vec::new(),
+        };
+
+        let mut store = Store::open_in_memory().unwrap();
+        let mut config = Config::default();
+        config.library.root = root.clone();
+        config.library.preset = PathPreset::NasDepth5;
+        config.library.asciify_paths = true;
+        let review_id = store
+            .enqueue_review(
+                &source_dir.display().to_string(),
+                "low_confidence",
+                Some(0.8),
+                &serde_json::to_string(&payload).unwrap(),
+                unix_now_secs(),
+            )
+            .unwrap();
+        QueuedReview {
+            _dir: dir,
+            root,
+            source_dir,
+            config,
+            store,
+            review_id,
+        }
+    }
+
+    fn library_is_empty(fx: &QueuedReview) -> bool {
+        fx.store
+            .query_tracks(&Query::parse("").unwrap(), &ListOptions::default())
+            .unwrap()
+            .is_empty()
+            && fx.store.load_all_present_releases().unwrap().is_empty()
+    }
+
+    #[test]
+    fn plan_matches_what_applying_the_candidate_does() {
+        let mut fx = queue_review(ImportMode::Reflink);
+        let (_, payload) = load_review_payload(&fx.store, fx.review_id).unwrap();
+        let tags = IncomingTags::read(&payload.group);
+        let before: Vec<TagSnapshot> = tags.0.iter().map(|t| t.clone().unwrap()).collect();
+        let mut library = fx.store.load_all_present_releases().unwrap();
+        let plan =
+            plan_candidate_import(&mut library, &fx.config, &fx.root, &payload, 0, &[], &tags)
+                .unwrap();
+        assert!(
+            library.is_empty(),
+            "the library snapshot comes back as it was"
+        );
+        assert_eq!(
+            fs::read_dir(&fx.root).unwrap().count(),
+            0,
+            "planning writes nothing"
+        );
+
+        let summary = apply_review_candidate(
+            &mut fx.store,
+            &fx.config,
+            &fx.root,
+            fx.review_id,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+
+        for (i, planned) in plan.files.iter().enumerate() {
+            let dest = planned.dest.as_ref().expect("both files pair");
+            assert!(!dest.replaces);
+            let landed = fx.root.join(&dest.rel_path);
+            assert!(landed.is_file(), "{} should exist", landed.display());
+            let after = snapshot_tags(&landed).unwrap();
+            assert_eq!(
+                TagSnapshot::diff(&before[i], &after),
+                planned.tag_changes,
+                "file {i}: the preview lists exactly the tags the import changed"
+            );
+        }
+        assert!(!plan.files[0].tag_changes.is_empty());
+        assert_eq!(plan.dest_dir(), Some(summary.dest_dir.as_str()));
+    }
+
+    #[test]
+    fn as_is_plan_matches_where_the_files_land_and_changes_no_tags() {
+        let mut fx = queue_review(ImportMode::Copy);
+        let (_, payload) = load_review_payload(&fx.store, fx.review_id).unwrap();
+        let mut library = fx.store.load_all_present_releases().unwrap();
+        let plan = plan_as_is_import(&mut library, &fx.config, &fx.root, &payload, &[]).unwrap();
+
+        apply_review_as_is(&mut fx.store, &fx.config, &fx.root, fx.review_id, &[]).unwrap();
+
+        for planned in &plan.files {
+            let dest = planned.dest.as_ref().unwrap();
+            assert!(fx.root.join(&dest.rel_path).is_file());
+            assert!(planned.tag_changes.is_empty());
+        }
+    }
+
+    #[test]
+    fn plan_flags_files_the_candidate_leaves_behind_and_files_it_would_replace() {
+        let fx = queue_review(ImportMode::Copy);
+        let (_, mut payload) = load_review_payload(&fx.store, fx.review_id).unwrap();
+        // Only the first file pairs with the candidate.
+        payload.candidates[0].mappings.truncate(1);
+        let tags = IncomingTags::read(&payload.group);
+        let mut library = fx.store.load_all_present_releases().unwrap();
+        let first =
+            plan_candidate_import(&mut library, &fx.config, &fx.root, &payload, 0, &[], &tags)
+                .unwrap();
+        assert!(first.files[0].dest.is_some());
+        assert!(
+            first.files[1].dest.is_none(),
+            "an unpaired file stays behind"
+        );
+        assert!(first.files[1].tag_changes.is_empty());
+
+        // A file already at the destination is reported as replaced.
+        let rel = first.files[0].dest.as_ref().unwrap().rel_path.clone();
+        fs::create_dir_all(fx.root.join(&rel).parent().unwrap()).unwrap();
+        fs::write(fx.root.join(&rel), b"old").unwrap();
+        let second =
+            plan_candidate_import(&mut library, &fx.config, &fx.root, &payload, 0, &[], &tags)
+                .unwrap();
+        assert!(second.files[0].dest.as_ref().unwrap().replaces);
+    }
+
+    #[test]
+    fn plan_names_files_whose_tags_cannot_be_read() {
+        let fx = queue_review(ImportMode::Copy);
+        let (_, payload) = load_review_payload(&fx.store, fx.review_id).unwrap();
+        fs::remove_file(fx.source_dir.join("02 second.flac")).unwrap();
+        let tags = IncomingTags::read(&payload.group);
+        let mut library = Vec::new();
+        let plan =
+            plan_candidate_import(&mut library, &fx.config, &fx.root, &payload, 0, &[], &tags)
+                .unwrap();
+        assert!(plan.files[0].unreadable.is_none());
+        assert!(!plan.files[0].tag_changes.is_empty());
+        assert!(plan.files[1].unreadable.is_some());
+        assert!(plan.files[1].tag_changes.is_empty());
+    }
+
+    #[test]
+    fn catalog_tag_changes_report_only_fields_the_write_alters() {
+        let before = TagSnapshot {
+            title: Some("Terratus".to_string()),
+            artist: Some("Justin E. Bell".to_string()),
+            album_artist: Some("Justin E. Bell".to_string()),
+            album: Some("Tyranny".to_string()),
+            track_number: Some(1),
+            year: Some(2016),
+            genre: Some("Soundtrack".to_string()),
+            ..TagSnapshot::default()
+        };
+        let mut release = catalog_release(vec![catalog_track(1, "Terratus")]);
+        let changes = catalog_tag_changes(&before, &release, &release.tracks[0], "flac");
+        let fields: Vec<&str> = changes.iter().map(|c| c.field.as_str()).collect();
+        assert_eq!(
+            fields,
+            [
+                "album",
+                "original_year",
+                "track_total",
+                "disc_number",
+                "disc_total",
+                "label",
+                "catalog_number"
+            ]
+        );
+        assert_eq!(changes[0].before.as_deref(), Some("Tyranny"));
+        assert_eq!(
+            changes[0].after.as_deref(),
+            Some("Tyranny (Original Soundtrack)")
+        );
+
+        // Credits replace their role's tag; the work composer only goes into Vorbis-style files.
+        release.tracks[0].credits.push(crate::model::Credit {
+            name: "Justin E. Bell".to_string(),
+            role: CreditRole::Composer,
+            instrument: None,
+            mb_artist_id: None,
+        });
+        release.tracks[0].work_composer = Some("Bach".to_string());
+        let flac = catalog_tag_changes(&before, &release, &release.tracks[0], "FLAC");
+        let mp3 = catalog_tag_changes(&before, &release, &release.tracks[0], "mp3");
+        assert!(flac.iter().any(|c| c.field == "composer"));
+        assert!(flac.iter().any(|c| c.field == "original_composer"));
+        assert!(mp3.iter().any(|c| c.field == "composer"));
+        assert!(!mp3.iter().any(|c| c.field == "original_composer"));
+    }
+
+    #[test]
+    fn tag_change_summary_pulls_out_changes_every_written_file_shares() {
+        let change = |field: &str, before: &str, after: &str| TagFieldDiff {
+            field: field.to_string(),
+            before: Some(before.to_string()),
+            after: Some(after.to_string()),
+        };
+        let written = |changes: Vec<TagFieldDiff>| PlannedFile {
+            dest: Some(PlannedDest {
+                rel_path: "A/b.flac".to_string(),
+                replaces: false,
+            }),
+            tag_changes: changes,
+            unreadable: None,
+        };
+        let plan = ImportPlan {
+            mode: ImportMode::Copy,
+            files: vec![
+                written(vec![
+                    change("album", "Tyranny", "Tyranny (OST)"),
+                    change("title", "terratus", "Terratus"),
+                ]),
+                PlannedFile {
+                    dest: None,
+                    tag_changes: Vec::new(),
+                    unreadable: None,
+                },
+                written(vec![
+                    change("album", "Tyranny", "Tyranny (OST)"),
+                    change("title", "second", "Second"),
+                ]),
+                written(vec![change("album", "Tyranny", "Tyranny (OST)")]),
+            ],
+        };
+        let summary = plan.tag_change_summary();
+        assert_eq!(
+            summary.shared,
+            vec![change("album", "Tyranny", "Tyranny (OST)")]
+        );
+        assert_eq!(summary.shared_files, 3, "files left behind are not counted");
+        let titles: Vec<usize> = summary.per_file.iter().map(|(i, _)| *i).collect();
+        assert_eq!(titles, [0, 2], "a file with nothing left over is dropped");
+
+        // With one written file nothing is "shared": its changes are all its own.
+        let single = ImportPlan {
+            mode: ImportMode::Copy,
+            files: vec![written(vec![change("album", "Tyranny", "Tyranny (OST)")])],
+        };
+        let summary = single.tag_change_summary();
+        assert!(summary.shared.is_empty());
+        assert_eq!(summary.per_file.len(), 1);
+    }
+
+    #[test]
+    fn merge_attrs_keeps_one_value_per_key() {
+        let attrs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let merged = merge_attrs(
+            &attrs(&[("soundtrack", "game"), ("mood", "rainy")]),
+            &attrs(&[("Soundtrack", "score"), ("era", "90s")]),
+        );
+        assert_eq!(
+            merged,
+            attrs(&[("soundtrack", "score"), ("mood", "rainy"), ("era", "90s")])
+        );
+    }
+
+    #[test]
+    fn release_attrs_are_journaled_only_when_they_change() {
+        let mut fx = queue_review(ImportMode::Copy);
+        apply_review_as_is(&mut fx.store, &fx.config, &fx.root, fx.review_id, &[]).unwrap();
+        let release_id = fx.store.load_all_present_releases().unwrap()[0].id;
+        let attrs = |value: &str| BTreeMap::from([("mood".to_string(), value.to_string())]);
+
+        let mut ops = Vec::new();
+        set_release_attrs(&fx.store, release_id, &attrs("rainy"), &mut ops).unwrap();
+        assert_eq!(
+            ops,
+            [UndoOp::SetReleaseAttr {
+                release_id,
+                key: "mood".to_string(),
+                before: None,
+                after: Some("rainy".to_string()),
+            }]
+        );
+
+        ops.clear();
+        set_release_attrs(&fx.store, release_id, &attrs("rainy"), &mut ops).unwrap();
+        assert!(ops.is_empty(), "an unchanged value records nothing");
+
+        set_release_attrs(&fx.store, release_id, &attrs("sunny"), &mut ops).unwrap();
+        assert_eq!(
+            ops,
+            [UndoOp::SetReleaseAttr {
+                release_id,
+                key: "mood".to_string(),
+                before: Some("rainy".to_string()),
+                after: Some("sunny".to_string()),
+            }]
+        );
+    }
+
+    #[test]
+    fn undoing_a_review_apply_reopens_the_item_and_restores_the_library() {
+        let mut fx = queue_review(ImportMode::Reflink);
+        let source = fx.source_dir.join("01 terratus.flac");
+        let source_bytes = fs::read(&source).unwrap();
+        let attrs = [("soundtrack".to_string(), "game".to_string())];
+
+        let summary = apply_review_candidate(
+            &mut fx.store,
+            &fx.config,
+            &fx.root,
+            fx.review_id,
+            0,
+            &attrs,
+            None,
+        )
+        .unwrap();
+        assert!(list_reviews(&fx.store, false).unwrap().is_empty());
+        assert!(!library_is_empty(&fx));
+
+        apply_undo(&mut fx.store, &fx.root, summary.batch_id).unwrap();
+
+        // Pending again, candidates intact, so the surface can offer the same choices.
+        let (row, payload) = load_review_payload(&fx.store, fx.review_id).unwrap();
+        assert_eq!(row.status, "pending");
+        assert_eq!(payload.candidates.len(), 1);
+        assert_eq!(list_reviews(&fx.store, false).unwrap().len(), 1);
+        // The library is back to empty: no rows, no files, no leftover folders.
+        assert!(library_is_empty(&fx));
+        assert_eq!(fs::read_dir(&fx.root).unwrap().count(), 0);
+        assert_eq!(fs::read(&source).unwrap(), source_bytes);
+
+        // And the item applies again, this time as-is.
+        apply_review_as_is(&mut fx.store, &fx.config, &fx.root, fx.review_id, &[]).unwrap();
+        assert!(list_reviews(&fx.store, false).unwrap().is_empty());
+        assert!(!library_is_empty(&fx));
+    }
+
+    #[test]
+    fn undoing_an_as_is_review_apply_reopens_the_item_too() {
+        let mut fx = queue_review(ImportMode::Copy);
+        let summary =
+            apply_review_as_is(&mut fx.store, &fx.config, &fx.root, fx.review_id, &[]).unwrap();
+        assert!(list_reviews(&fx.store, false).unwrap().is_empty());
+
+        apply_undo(&mut fx.store, &fx.root, summary.batch_id).unwrap();
+
+        assert_eq!(list_reviews(&fx.store, false).unwrap().len(), 1);
+        assert!(library_is_empty(&fx));
+    }
+
+    #[test]
+    fn undoing_a_moved_review_apply_returns_files_with_their_old_tags() {
+        let mut fx = queue_review(ImportMode::Move);
+        let source = fx.source_dir.join("01 terratus.flac");
+        let original = snapshot_tags(&source).unwrap();
+
+        let summary = apply_review_candidate(
+            &mut fx.store,
+            &fx.config,
+            &fx.root,
+            fx.review_id,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert!(!source.exists(), "moved into the library");
+
+        apply_undo(&mut fx.store, &fx.root, summary.batch_id).unwrap();
+
+        assert!(source.is_file());
+        assert_eq!(
+            snapshot_tags(&source).unwrap(),
+            original,
+            "the retagged file comes back with the tags it had"
+        );
+        assert_eq!(list_reviews(&fx.store, false).unwrap().len(), 1);
+        assert!(library_is_empty(&fx));
+        assert_eq!(fs::read_dir(&fx.root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn undoing_an_in_place_review_apply_restores_the_tags_it_rewrote() {
+        let mut fx = queue_review(ImportMode::InPlace);
+        let file = fx.source_dir.join("01 terratus.flac");
+        let original = snapshot_tags(&file).unwrap();
+
+        let summary = apply_review_candidate(
+            &mut fx.store,
+            &fx.config,
+            &fx.root,
+            fx.review_id,
+            0,
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_ne!(snapshot_tags(&file).unwrap(), original);
+
+        apply_undo(&mut fx.store, &fx.root, summary.batch_id).unwrap();
+
+        assert!(file.is_file(), "an in-place file never moves");
+        assert_eq!(snapshot_tags(&file).unwrap(), original);
+        assert_eq!(list_reviews(&fx.store, false).unwrap().len(), 1);
+        assert!(library_is_empty(&fx));
+    }
+
+    #[test]
+    fn a_skipped_review_item_can_be_reopened_but_a_pending_one_cannot() {
+        let mut fx = queue_review(ImportMode::Copy);
+        assert!(matches!(
+            reopen_review_item(&mut fx.store, fx.review_id),
+            Err(ImportError::ReviewNotSkipped(_, _))
+        ));
+
+        skip_review_item(&mut fx.store, fx.review_id).unwrap();
+        assert!(list_reviews(&fx.store, false).unwrap().is_empty());
+
+        reopen_review_item(&mut fx.store, fx.review_id).unwrap();
+        assert_eq!(list_reviews(&fx.store, false).unwrap().len(), 1);
     }
 }
