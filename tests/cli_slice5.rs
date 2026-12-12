@@ -216,26 +216,33 @@ fn tern_plugin_manifest_and_entries_are_valid() {
 
     assert_eq!(manifest["schema"].as_integer(), Some(1));
     assert_eq!(manifest["id"].as_str(), Some("clio"));
-    let host = manifest["host"].as_str().expect("host entry");
-    let window = manifest["window"].as_str().expect("window entry");
-
-    let host_src = fs::read_to_string(plugin_dir.join(host)).expect("host.luau exists");
-    let window_src = fs::read_to_string(plugin_dir.join(window)).expect("window.luau exists");
-    assert!(host_src.contains("local WIDGET_ID = \"now-playing\""));
-    assert!(host_src.contains("tern.chrome.widget(WIDGET_ID"));
-    assert!(host_src.contains("tern.process.spawn"));
-    assert!(window_src.contains("pick-play"));
-    assert!(window_src.contains("cx:pick"));
+    for entry in ["host", "window"] {
+        let path = manifest[entry].as_str().expect("entry named");
+        assert!(
+            plugin_dir.join(path).is_file(),
+            "{entry} entry {path} exists"
+        );
+    }
 
     // Guard against Lua/Luau reserved keywords used as unquoted field names or dot-properties.
     let kw_re = regex::Regex::new(
         r"(?m)(?:\.(?:and|break|do|else|elseif|end|false|for|function|if|in|local|nil|not|or|repeat|return|then|true|until|while)\b|^\s*(?:and|break|do|else|elseif|end|false|for|function|if|in|local|nil|not|or|repeat|return|then|true|until|while)\s*:)",
     )
     .unwrap();
-    for (name, src) in [(host, &host_src), (window, &window_src)] {
-        assert!(
-            !kw_re.is_match(src),
-            "{name} uses a reserved Luau keyword as an unquoted field or dot-property"
-        );
+    let mut dirs = vec![plugin_dir];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "luau") {
+                let src = fs::read_to_string(&path).unwrap();
+                assert!(
+                    !kw_re.is_match(&src),
+                    "{} uses a reserved Luau keyword as an unquoted field or dot-property",
+                    path.display()
+                );
+            }
+        }
     }
 }

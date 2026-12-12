@@ -12,7 +12,7 @@ Clio is a modern, fast, Rust-based music library manager and autotagger — a su
 ### Clio + Tern
 - Clio includes a lean, auto-started local playback/queue daemon that delegates actual audio decoding and output to **`mpv` via JSON IPC** behind a pluggable `AudioBackend` trait.
 - **TSP (`tern-sdk`)** renders rich interactive surfaces when `clio` runs inside a Tern pane (`review`, `ls`, `show`, `player`) and degrades cleanly to plain text / ANSI outside Tern.
-- A thin **Tern Luau plugin** (`tern/`) connects to Clio via `clio` CLI commands and a streaming `clio events --jsonl` process to provide a persistent Now Playing chrome widget, global command palette/keybinds, and a daemon-hosted player block (`clio.player`).
+- A thin **Tern Luau plugin** (`tern/`) connects to Clio via `clio` CLI commands and a streaming `clio events --jsonl` process to provide a Now Playing chrome widget, palette commands, pickers and Carly tools. The one player is the `clio player` TSP surface; the plugin opens it rather than drawing its own.
 
 ## 2. Core Invariants
 
@@ -142,19 +142,30 @@ Clio adopts a **Meret-aligned typed query syntax**, shared across `clio ls`, `cl
 
 ### CLI Surfaces via TSP (`tern-sdk`)
 - `clio` detects Tern automatically through the `tern-sdk` handshake (respecting `TERN_TSP=0` and non-TTY piping).
-- `clio review`: interactive diff card with match candidates, confidence badge, tag changes table, destination preview, and action buttons (`Apply`, `Next Candidate`, `Preview Audio`, `As-Is`, `Skip`).
+- `clio review`: candidates with match badges, a detail card (Apply, Import as-is, Add MBID…, Set attribute…, Next, Skip), and Pairing / Destination / Tag changes views computed by the same planner the apply uses, so the preview cannot drift. Apply, as-is and Skip run at once and offer Undo (toast, head button, `z`), which reverts the batch and reopens the item. Any incoming file can be previewed through the daemon. Esc never ends the session; `q` leaves remaining items pending.
 - `clio ls` / `clio show`: structured tables and release/work/person summary cards.
-- `clio player [--tab releases|tracks|queue] [query]`: the one player, a fullscreen `screen` surface (`font = "sans"`). Releases, Tracks and Queue views share a filter (text and idiom), with the selected item's card beside the table (above it on a narrow pane or phone) and a dock for seek, volume and transport. Play replaces the queue and says so in a toast; Play next and Append sit beside it; queue entries are removed and moved from row menus, card buttons or keys. It reopens on the view and filter it was left on. It stays usable if the daemon goes away (Offline, retrying).
+- `clio player [--tab releases|tracks|queue] [query]`: the one player, a fullscreen `screen` surface (`font = "sans"`). Releases, Tracks and Queue views share a filter (text and idiom) and sortable tables with real totals; the selected item's card (with cover art) sits beside the table, above it below ~90 columns so it works from Tern on a phone. The dock holds seek and volume sliders and transport. Play replaces the queue and says so in a toast; Play next and Append sit beside it; queue entries are removed and moved from row menus, card buttons or keys. It reopens on the view and filter it was left on, and reconnects when the daemon restarts (Offline, retrying).
 - Outside Tern, every command renders clean plain text / ANSI tables or `--json`.
 
+#### Surface conventions
+Both interactive surfaces follow Tern's design guide (`tern docs guides/design`):
+- **Keys show sparingly.** A keycap appears only where the key is the point (play/pause, the selected item's primary action). The legend is one short line ending in `? keys`; `?` opens the full binding sheet. Narrow (phone) layouts show no keycaps. Aliases (j/k beside arrows, `[` `]` beside Tab) work but are never displayed.
+- **Every action has a touch path:** buttons on the detail card, row menus, sliders. Nothing is reachable by key alone.
+- **Fleeting outcomes are toasts; lasting failures are cards** with Retry. Loading, empty and error states are distinct.
+- **Undo over confirm:** an undoable action (a review apply) runs at once and offers Undo; a confirm strip is kept for what cannot be undone (clearing the queue).
+- **Color only where it means a state** (playing, paused, error); idioms are plain text.
+
 ### Thin Tern Luau Plugin (`tern/`)
-- `tern/plugin.toml` (`schema = 1`, `id = "clio"`), `tern/host.luau`, `tern/window.luau`.
+- `tern/plugin.toml` (`schema = 1`, `id = "clio"`, no blocks), `tern/host.luau`, `tern/window.luau`, and `tern/lib/text.luau` (helpers both halves `require`).
 - **Host half (`host.luau`):**
-  - Spawns `clio events --jsonl` once via `tern.process.spawn` to maintain live Now Playing + queue state in memory.
-  - Publishes a `clio.now_playing` chrome widget (visible across all attached windows, updated via `tern.chrome.refresh()` on events — zero polling).
-  - Implements the persistent `clio.player` block (survives window closes, mirrors to remote/iOS clients).
+  - Keeps one `clio events --jsonl` stream open (`tern.process.spawn`), with backoff reconnects. Its state is one enum: connecting, live, offline.
+  - Publishes the `clio/now-playing` chrome widget. Position is extrapolated from the snapshot's `anchor_unix_ms`; a once-a-second tick runs only while a track plays. The widget is always present: muted "Clio" when idle (card: Resume, Open player), "Clio offline" with Retry, or the playing track with transport, queue, volume and Open player rows. A click shows the card; it never toggles playback.
+  - Card actions run on the host, so they reach the Clio of the machine serving the session; failures toast in the window that clicked. Open player goes through a `tern-clio:player` link the window half claims, since the host cannot lay out panes.
 - **Window half (`window.luau`):**
-  - Registers palette commands and bindable actions: `Clio: Play / Pause`, `Clio: Next`, `Clio: Previous`, `Clio: Pick & Play…` (fuzzy `cx:pick` over `clio ls --json`), `Clio: Open Player`, `Clio: Review Inbox`.
+  - Palette commands with terse titles under the "Clio" group (Play / pause, Next track, Stop playback, Shuffle queue, Cycle repeat, Volume up/down, Pick release…, Pick track…, Play query…, Open Clio player, Open Clio review queue). None ship default chords; media keys (MPRIS) cover transport, and every command is bindable.
+  - Commands that run `clio` run it on the window's machine, so they hide on iOS and in windows showing a remote session. The two openers work everywhere: they focus an existing `clio player` / `clio review` pane or open one in a named tab on the session's host.
+  - Pickers: Pick release… lists the whole library; Pick track… asks for a query first (remembered in `tern.kv`). Both end with Play now / Play next / Append and a toast naming the effect.
+  - Carly tools (`search`, `now_playing`, `play`, `control`, `volume`): playback and lookup only, no disk writes.
 
 ## 9. Extensibility
 
@@ -190,8 +201,9 @@ clio/
 │   └── ui/              # TSP (tern-sdk) surfaces + plain ANSI/JSON renderers
 └── tern/
     ├── plugin.toml      # Tern plugin manifest (schema = 1)
-    ├── host.luau        # Event watcher, Now Playing chrome widget, clio.player block
-    └── window.luau      # Palette commands, keybind actions, cx:pick music launcher
+    ├── host.luau        # Event watcher, Now Playing chrome widget
+    ├── window.luau      # Palette commands, pickers, tern-clio: links, Carly tools
+    └── lib/text.luau    # Helpers shared by both halves
 ```
 
 ### Vertical Slices
@@ -199,4 +211,4 @@ clio/
 2. **Slice 2 — Path Engine, Atomic Writes & Undo:** `paths` (simple + `nas-depth5` presets, `alpha_bucket`, `unique`), `tags` write-back, transaction journal, `clio organize`, `clio retag`, `clio attr`, and `clio undo`.
 3. **Slice 3 — Identification & Non-Blocking Import:** `provider` (MusicBrainz + cached rate-limited HTTP, in-process `rusty-chromaprint` + AcoustID, Cover Art Archive), parallel `clio import` (reflink/copy + confidence auto-apply + persistent review queue), and `clio review` (TSP + ANSI).
 4. **Slice 4 — Playback Daemon & `mpv` IPC:** `daemon` (auto-started Unix socket + `clio events --jsonl`), `player` (work-aware queue, `MpvBackend`, persisted resume + play log, MPRIS/media keys), `clio play/pause/next/status/queue`.
-5. **Slice 5 — Tern Integration:** TSP interactive `clio review` & fullscreen `clio player` surfaces (`tern-sdk`) + `tern/` Luau plugin (chrome Now Playing widget, `clio.player` block, palette commands & `cx:pick` launcher).
+5. **Slice 5 — Tern Integration:** TSP interactive `clio review` & fullscreen `clio player` surfaces (`tern-sdk`) + `tern/` Luau plugin (chrome Now Playing widget, palette commands, `cx:pick` launchers, Carly tools).

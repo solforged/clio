@@ -16,7 +16,7 @@ To build and install the release `clio` binary (`~/.local/bin/clio`) and link/re
 mise run install
 ```
 
-Or link the plugin on its own (`clio/now-playing` chrome widget, `clio.player` host block, and palette commands like `Clio: Pick Release & Play…`):
+Or link the plugin on its own (the `clio/now-playing` chrome widget, palette commands such as Pick release… and Open Clio player, and Carly tools):
 
 ```sh
 mise run tern:link
@@ -32,3 +32,5 @@ mise run lint
 mise run test
 mise exec -- cargo run -- --help
 ```
+
+To check the Tern surfaces by eye, `mise run shots` renders the scenarios in `tests/shots/` against a synthetic library (`mise run fixture` rebuilds it) into `target/shots/clio/`, and `mise run audit` reports touch problems at phone width.
