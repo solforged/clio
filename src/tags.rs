@@ -2,10 +2,12 @@ use crate::model::{
     AudioFormat, Credit, CreditRole, Idiom, extract_people, extract_role_people, fold_search_text,
 };
 use crate::store::ScannedTrack;
-use lofty::config::ParseOptions;
+use lofty::config::{ParseOptions, WriteOptions};
 use lofty::file::{AudioFile, FileType, TaggedFileExt};
 use lofty::prelude::{Accessor, ItemKey};
 use lofty::probe::Probe;
+use lofty::tag::Tag;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -593,19 +595,459 @@ fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-fn tag_err(path: &Path, err: impl ToString) -> TagError {
+/// Explicit per-field edit operation for `clio retag`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum FieldEdit<T> {
+    #[default]
+    Keep,
+    Set(T),
+    Clear,
+}
+
+impl<T: Clone> FieldEdit<T> {
+    pub fn apply(&self, current: &Option<T>) -> Option<T> {
+        match self {
+            Self::Keep => current.clone(),
+            Self::Set(val) => Some(val.clone()),
+            Self::Clear => None,
+        }
+    }
+}
+
+/// Snapshot of writable canonical tags captured before/after a write for preview and undo.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TagSnapshot {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album_artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub year: Option<i32>,
+    pub original_year: Option<i32>,
+    pub track_number: Option<u32>,
+    pub track_total: Option<u32>,
+    pub disc_number: Option<u32>,
+    pub disc_total: Option<u32>,
+    pub work: Option<String>,
+    pub movement: Option<String>,
+    pub movement_number: Option<u32>,
+    pub composer: Option<String>,
+    pub original_composer: Option<String>,
+    pub conductor: Option<String>,
+    pub arranger: Option<String>,
+    pub lyricist: Option<String>,
+    pub producer: Option<String>,
+    pub engineer: Option<String>,
+    pub label: Option<String>,
+    pub catalog_number: Option<String>,
+    pub isrc: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TagPatch {
+    pub title: FieldEdit<String>,
+    pub artist: FieldEdit<String>,
+    pub album_artist: FieldEdit<String>,
+    pub album: FieldEdit<String>,
+    pub genre: FieldEdit<String>,
+    pub year: FieldEdit<i32>,
+    pub original_year: FieldEdit<i32>,
+    pub track_number: FieldEdit<u32>,
+    pub track_total: FieldEdit<u32>,
+    pub disc_number: FieldEdit<u32>,
+    pub disc_total: FieldEdit<u32>,
+    pub work: FieldEdit<String>,
+    pub movement: FieldEdit<String>,
+    pub movement_number: FieldEdit<u32>,
+    pub composer: FieldEdit<String>,
+    pub original_composer: FieldEdit<String>,
+    pub conductor: FieldEdit<String>,
+    pub arranger: FieldEdit<String>,
+    pub lyricist: FieldEdit<String>,
+    pub producer: FieldEdit<String>,
+    pub engineer: FieldEdit<String>,
+    pub label: FieldEdit<String>,
+    pub catalog_number: FieldEdit<String>,
+    pub isrc: FieldEdit<String>,
+}
+
+impl TagPatch {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn apply_to(&self, before: &TagSnapshot) -> TagSnapshot {
+        TagSnapshot {
+            title: self.title.apply(&before.title),
+            artist: self.artist.apply(&before.artist),
+            album_artist: self.album_artist.apply(&before.album_artist),
+            album: self.album.apply(&before.album),
+            genre: self.genre.apply(&before.genre),
+            year: self.year.apply(&before.year),
+            original_year: self.original_year.apply(&before.original_year),
+            track_number: self.track_number.apply(&before.track_number),
+            track_total: self.track_total.apply(&before.track_total),
+            disc_number: self.disc_number.apply(&before.disc_number),
+            disc_total: self.disc_total.apply(&before.disc_total),
+            work: self.work.apply(&before.work),
+            movement: self.movement.apply(&before.movement),
+            movement_number: self.movement_number.apply(&before.movement_number),
+            composer: self.composer.apply(&before.composer),
+            original_composer: self.original_composer.apply(&before.original_composer),
+            conductor: self.conductor.apply(&before.conductor),
+            arranger: self.arranger.apply(&before.arranger),
+            lyricist: self.lyricist.apply(&before.lyricist),
+            producer: self.producer.apply(&before.producer),
+            engineer: self.engineer.apply(&before.engineer),
+            label: self.label.apply(&before.label),
+            catalog_number: self.catalog_number.apply(&before.catalog_number),
+            isrc: self.isrc.apply(&before.isrc),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagFieldDiff {
+    pub field: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+impl TagSnapshot {
+    pub fn from_raw(raw: &RawTags) -> Self {
+        let role_str = |role: CreditRole| -> Option<String> {
+            let joined: Vec<&str> = raw
+                .role_tags
+                .iter()
+                .filter(|(r, _)| *r == role)
+                .flat_map(|(_, vals)| vals.iter().map(String::as_str))
+                .collect();
+            (!joined.is_empty()).then(|| joined.join("; "))
+        };
+        Self {
+            title: raw.title.clone(),
+            artist: raw.artist.clone(),
+            album_artist: raw.album_artist.clone(),
+            album: raw.album.clone(),
+            genre: raw.genre.clone(),
+            year: raw.year,
+            original_year: raw.original_year,
+            track_number: raw.track_number,
+            track_total: raw.track_total,
+            disc_number: raw.disc_number,
+            disc_total: raw.disc_total,
+            work: raw.work.clone(),
+            movement: raw.movement.clone(),
+            movement_number: raw.movement_number,
+            composer: role_str(CreditRole::Composer),
+            original_composer: raw.original_composer.clone(),
+            conductor: role_str(CreditRole::Conductor),
+            arranger: role_str(CreditRole::Arranger),
+            lyricist: role_str(CreditRole::Lyricist),
+            producer: role_str(CreditRole::Producer),
+            engineer: role_str(CreditRole::Engineer),
+            label: raw.label.clone(),
+            catalog_number: raw.catalog_number.clone(),
+            isrc: raw.isrc.clone(),
+        }
+    }
+
+    pub fn diff(before: &Self, after: &Self) -> Vec<TagFieldDiff> {
+        let mut diffs = Vec::new();
+        macro_rules! push_str {
+            ($name:literal, $field:ident) => {
+                if before.$field != after.$field {
+                    diffs.push(TagFieldDiff {
+                        field: $name.to_string(),
+                        before: before.$field.clone(),
+                        after: after.$field.clone(),
+                    });
+                }
+            };
+        }
+        macro_rules! push_num {
+            ($name:literal, $field:ident) => {
+                if before.$field != after.$field {
+                    diffs.push(TagFieldDiff {
+                        field: $name.to_string(),
+                        before: before.$field.map(|v| v.to_string()),
+                        after: after.$field.map(|v| v.to_string()),
+                    });
+                }
+            };
+        }
+        push_str!("title", title);
+        push_str!("artist", artist);
+        push_str!("album_artist", album_artist);
+        push_str!("album", album);
+        push_str!("genre", genre);
+        push_num!("year", year);
+        push_num!("original_year", original_year);
+        push_num!("track_number", track_number);
+        push_num!("track_total", track_total);
+        push_num!("disc_number", disc_number);
+        push_num!("disc_total", disc_total);
+        push_str!("work", work);
+        push_str!("movement", movement);
+        push_num!("movement_number", movement_number);
+        push_str!("composer", composer);
+        push_str!("original_composer", original_composer);
+        push_str!("conductor", conductor);
+        push_str!("arranger", arranger);
+        push_str!("lyricist", lyricist);
+        push_str!("producer", producer);
+        push_str!("engineer", engineer);
+        push_str!("label", label);
+        push_str!("catalog_number", catalog_number);
+        push_str!("isrc", isrc);
+        diffs
+    }
+}
+
+/// Writes only the tag fields that changed between `before` and `after`, preserving
+/// embedded cover art and all untouched frames.
+pub fn write_tag_snapshot(
+    path: &Path,
+    before: &TagSnapshot,
+    after: &TagSnapshot,
+) -> Result<(), TagError> {
+    if before == after {
+        return Ok(());
+    }
+
+    let mut tagged = Probe::open(path)
+        .map_err(|e| tag_err(path, e))?
+        .read()
+        .map_err(|e| tag_err(path, e))?;
+
+    let file_type = tagged.file_type();
+    if tagged.primary_tag().is_none() {
+        tagged.insert_tag(Tag::new(tagged.primary_tag_type()));
+    }
+    let tag = tagged
+        .primary_tag_mut()
+        .ok_or_else(|| tag_msg(path, "file format does not support writable tags"))?;
+
+    if before.title != after.title {
+        match &after.title {
+            Some(v) => tag.set_title(v.clone()),
+            None => tag.remove_title(),
+        }
+    }
+    if before.artist != after.artist {
+        tag.remove_key(ItemKey::TrackArtists);
+        set_or_remove_text(tag, ItemKey::TrackArtist, after.artist.as_deref());
+    }
+    if before.album_artist != after.album_artist {
+        tag.remove_key(ItemKey::AlbumArtists);
+        set_or_remove_text(tag, ItemKey::AlbumArtist, after.album_artist.as_deref());
+    }
+    if before.album != after.album {
+        match &after.album {
+            Some(v) => tag.set_album(v.clone()),
+            None => tag.remove_album(),
+        }
+    }
+    if before.genre != after.genre {
+        match &after.genre {
+            Some(v) => tag.set_genre(v.clone()),
+            None => tag.remove_genre(),
+        }
+    }
+    if before.year != after.year {
+        tag.remove_key(ItemKey::Year);
+        let year_str = after.year.map(|y| y.to_string());
+        set_or_remove_text(tag, ItemKey::RecordingDate, year_str.as_deref());
+    }
+    if before.original_year != after.original_year {
+        let year_str = after.original_year.map(|y| y.to_string());
+        set_or_remove_text(tag, ItemKey::OriginalReleaseDate, year_str.as_deref());
+    }
+    if before.track_number != after.track_number {
+        match after.track_number {
+            Some(n) => tag.set_track(n),
+            None => tag.remove_track(),
+        }
+    }
+    if before.track_total != after.track_total {
+        match after.track_total {
+            Some(n) => tag.set_track_total(n),
+            None => tag.remove_track_total(),
+        }
+    }
+    if before.disc_number != after.disc_number {
+        match after.disc_number {
+            Some(n) => tag.set_disk(n),
+            None => tag.remove_disk(),
+        }
+    }
+    if before.disc_total != after.disc_total {
+        match after.disc_total {
+            Some(n) => tag.set_disk_total(n),
+            None => tag.remove_disk_total(),
+        }
+    }
+    if before.work != after.work {
+        set_or_remove_text(tag, ItemKey::Work, after.work.as_deref());
+    }
+    if before.movement != after.movement {
+        set_or_remove_text(tag, ItemKey::Movement, after.movement.as_deref());
+    }
+    if before.movement_number != after.movement_number {
+        let num = after.movement_number.map(|n| n.to_string());
+        set_or_remove_text(tag, ItemKey::MovementNumber, num.as_deref());
+    }
+    if before.composer != after.composer {
+        set_or_remove_text(tag, ItemKey::Composer, after.composer.as_deref());
+    }
+    if before.conductor != after.conductor {
+        set_or_remove_text(tag, ItemKey::Conductor, after.conductor.as_deref());
+    }
+    if before.arranger != after.arranger {
+        set_or_remove_text(tag, ItemKey::Arranger, after.arranger.as_deref());
+    }
+    if before.lyricist != after.lyricist {
+        set_or_remove_text(tag, ItemKey::Lyricist, after.lyricist.as_deref());
+    }
+    if before.producer != after.producer {
+        set_or_remove_text(tag, ItemKey::Producer, after.producer.as_deref());
+    }
+    if before.engineer != after.engineer {
+        set_or_remove_text(tag, ItemKey::Engineer, after.engineer.as_deref());
+    }
+    if before.label != after.label {
+        set_or_remove_text(tag, ItemKey::Label, after.label.as_deref());
+    }
+    if before.catalog_number != after.catalog_number {
+        set_or_remove_text(tag, ItemKey::CatalogNumber, after.catalog_number.as_deref());
+    }
+    if before.isrc != after.isrc {
+        set_or_remove_text(tag, ItemKey::Isrc, after.isrc.as_deref());
+    }
+
+    tagged
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|e| tag_err(path, e))?;
+
+    if before.original_composer != after.original_composer
+        && matches!(
+            file_type,
+            FileType::Flac | FileType::Vorbis | FileType::Opus | FileType::Speex
+        )
+    {
+        write_vorbis_comment(
+            path,
+            file_type,
+            "ORIGINAL_COMPOSER",
+            after.original_composer.as_deref(),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn set_or_remove_text(tag: &mut Tag, key: ItemKey, value: Option<&str>) {
+    tag.remove_key(key);
+    if let Some(val) = value {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            tag.insert_text(key, trimmed.to_string());
+        }
+    }
+}
+
+fn write_vorbis_comment(
+    path: &Path,
+    file_type: FileType,
+    key: &str,
+    value: Option<&str>,
+) -> Result<(), TagError> {
+    let mut file = File::open(path).map_err(|e| tag_err(path, e))?;
+    let options = ParseOptions::new();
+    match file_type {
+        FileType::Flac => {
+            let mut flac = lofty::flac::FlacFile::read_from(&mut file, options)
+                .map_err(|e| tag_err(path, e))?;
+            drop(file);
+            let comments = flac
+                .vorbis_comments_mut()
+                .ok_or_else(|| tag_msg(path, "FLAC missing Vorbis comments block"))?;
+            comments.remove(key).for_each(drop);
+            if let Some(val) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                comments.insert(key.to_string(), val.to_string());
+            }
+            flac.save_to_path(path, WriteOptions::default())
+                .map_err(|e| tag_err(path, e))?;
+        }
+        FileType::Vorbis => {
+            let mut vorbis = lofty::ogg::VorbisFile::read_from(&mut file, options)
+                .map_err(|e| tag_err(path, e))?;
+            drop(file);
+            let comments = vorbis.vorbis_comments_mut();
+            comments.remove(key).for_each(drop);
+            if let Some(val) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                comments.insert(key.to_string(), val.to_string());
+            }
+            vorbis
+                .save_to_path(path, WriteOptions::default())
+                .map_err(|e| tag_err(path, e))?;
+        }
+        FileType::Opus => {
+            let mut opus = lofty::ogg::OpusFile::read_from(&mut file, options)
+                .map_err(|e| tag_err(path, e))?;
+            drop(file);
+            let comments = opus.vorbis_comments_mut();
+            comments.remove(key).for_each(drop);
+            if let Some(val) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                comments.insert(key.to_string(), val.to_string());
+            }
+            opus.save_to_path(path, WriteOptions::default())
+                .map_err(|e| tag_err(path, e))?;
+        }
+        FileType::Speex => {
+            let mut speex = lofty::ogg::SpeexFile::read_from(&mut file, options)
+                .map_err(|e| tag_err(path, e))?;
+            drop(file);
+            let comments = speex.vorbis_comments_mut();
+            comments.remove(key).for_each(drop);
+            if let Some(val) = value.map(str::trim).filter(|v| !v.is_empty()) {
+                comments.insert(key.to_string(), val.to_string());
+            }
+            speex
+                .save_to_path(path, WriteOptions::default())
+                .map_err(|e| tag_err(path, e))?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn tag_err(path: &Path, err: impl std::error::Error) -> TagError {
+    let mut message = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        message.push_str(": ");
+        message.push_str(&src.to_string());
+        cur = src.source();
+    }
     TagError {
         path: path.display().to_string(),
-        message: err.to_string(),
+        message,
+    }
+}
+
+fn tag_msg(path: &Path, message: impl Into<String>) -> TagError {
+    TagError {
+        path: path.display().to_string(),
+        message: message.into(),
     }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use lofty::config::WriteOptions;
     use lofty::prelude::TagExt;
-    use lofty::tag::{ItemValue, Tag, TagItem, TagType};
+    use lofty::tag::{ItemValue, TagItem, TagType};
     use std::io::Write;
     use tempfile::TempDir;
 
@@ -642,7 +1084,10 @@ pub(crate) mod tests {
         bytes.extend_from_slice(&[0; 6]);
         let packed: u64 = (96_000u64 << 44) | (1u64 << 41) | (23u64 << 36) | 96_000u64;
         bytes.extend_from_slice(&packed.to_be_bytes());
+        // 16-byte MD5 signature
         bytes.extend_from_slice(&[0; 16]);
+        // Minimal audio payload after metadata blocks (matches real FLAC layout where metadata precedes frames).
+        bytes.extend_from_slice(&[0xFF, 0xF8, 0x69, 0x04, 0x00, 0x00, 0x00, 0x00]);
         let mut f = File::create(path).unwrap();
         f.write_all(&bytes).unwrap();
     }
@@ -707,5 +1152,59 @@ pub(crate) mod tests {
         let (idiom2, attrs2) = infer_idiom_and_attrs("Artists/B/Bach/Singles/Prelude.flac", &tags);
         assert_eq!(idiom2, Idiom::Single);
         assert!(attrs2.is_empty());
+    }
+
+    #[test]
+    fn write_tag_snapshot_updates_selected_fields_and_reverts_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("01 Aria.flac");
+        write_minimal_flac(&file);
+
+        let mut initial = Tag::new(TagType::VorbisComments);
+        initial.set_title("Aria".to_string());
+        initial.set_artist("Glenn Gould".to_string());
+        initial.set_album("Goldberg Variations".to_string());
+        initial.insert_text(ItemKey::RecordingDate, "1955".to_string());
+        initial.push(TagItem::new(
+            ItemKey::Performer,
+            ItemValue::Text("Glenn Gould (piano)".to_string()),
+        ));
+        initial
+            .save_to_path(&file, WriteOptions::default())
+            .unwrap();
+
+        let before = TagSnapshot::from_raw(&read_tags(&file).unwrap());
+        let patch = TagPatch {
+            year: FieldEdit::Set(1981),
+            work: FieldEdit::Set("Goldberg Variations, BWV 988".to_string()),
+            original_composer: FieldEdit::Set("Johann Sebastian Bach".to_string()),
+            ..Default::default()
+        };
+        let after = patch.apply_to(&before);
+        let diffs = TagSnapshot::diff(&before, &after);
+        assert_eq!(diffs.len(), 3);
+
+        write_tag_snapshot(&file, &before, &after).unwrap();
+        let updated_raw = read_tags(&file).unwrap();
+        assert_eq!(updated_raw.year, Some(1981));
+        assert_eq!(
+            updated_raw.work.as_deref(),
+            Some("Goldberg Variations, BWV 988")
+        );
+        assert_eq!(
+            updated_raw.original_composer.as_deref(),
+            Some("Johann Sebastian Bach")
+        );
+        // Untouched performer credit must survive write-back intact.
+        assert!(
+            build_credits(&updated_raw)
+                .iter()
+                .any(|c| c.role == CreditRole::Performer && c.name == "Glenn Gould")
+        );
+
+        // Undo by swapping after -> before.
+        write_tag_snapshot(&file, &after, &before).unwrap();
+        let reverted = TagSnapshot::from_raw(&read_tags(&file).unwrap());
+        assert_eq!(reverted, before);
     }
 }

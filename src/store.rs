@@ -7,6 +7,7 @@ use regex::RegexBuilder;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
@@ -14,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
 const SCHEMA_V1: &str = include_str!("../migrations/0001_init.sql");
-const CURRENT_SCHEMA_VERSION: i32 = 1;
+const SCHEMA_V2: &str = include_str!("../migrations/0002_undo_journal.sql");
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -132,6 +133,23 @@ pub struct ListOptions {
     pub approx_threshold: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UndoBatchInfo {
+    pub id: i64,
+    pub kind: String,
+    pub summary: String,
+    pub created_at: i64,
+    pub undone_at: Option<i64>,
+    pub op_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoOpRecord {
+    pub seq: i64,
+    pub op_kind: String,
+    pub payload_json: String,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -160,9 +178,13 @@ impl Store {
         register_functions(&conn)?;
 
         let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if version < CURRENT_SCHEMA_VERSION {
+        if version < 1 {
             conn.execute_batch(SCHEMA_V1)?;
-            conn.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION)?;
+            conn.pragma_update(None, "user_version", 1)?;
+        }
+        if version < 2 {
+            conn.execute_batch(SCHEMA_V2)?;
+            conn.pragma_update(None, "user_version", 2)?;
         }
 
         Ok(Self { conn })
@@ -246,6 +268,25 @@ impl Store {
         Ok(())
     }
 
+    pub fn get_track_attr(&self, track_id: i64, key: &str) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT value FROM track_attrs WHERE track_id = ?1 AND key = ?2",
+                params![track_id, key.to_ascii_lowercase()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn delete_track_attr(&self, track_id: i64, key: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM track_attrs WHERE track_id = ?1 AND key = ?2",
+            params![track_id, key.to_ascii_lowercase()],
+        )?;
+        Ok(())
+    }
+
     pub fn set_release_attr(
         &self,
         release_id: i64,
@@ -259,6 +300,404 @@ impl Store {
             params![release_id, key.to_ascii_lowercase(), value, fold_search_text(value)],
         )?;
         Ok(())
+    }
+
+    pub fn get_release_attr(
+        &self,
+        release_id: i64,
+        key: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT value FROM release_attrs WHERE release_id = ?1 AND key = ?2",
+                params![release_id, key.to_ascii_lowercase()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    pub fn delete_release_attr(&self, release_id: i64, key: &str) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM release_attrs WHERE release_id = ?1 AND key = ?2",
+            params![release_id, key.to_ascii_lowercase()],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_track_path(
+        &mut self,
+        track_id: i64,
+        new_rel_path: &str,
+        mtime_secs: i64,
+        now_secs: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE tracks SET rel_path = ?1, mtime_secs = ?2, missing = 0, updated_at = ?3 WHERE id = ?4",
+            params![new_rel_path, mtime_secs, now_secs, track_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_release_art_path(
+        &mut self,
+        release_id: i64,
+        art_path: Option<&str>,
+        now_secs: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE releases SET art_path = ?1, updated_at = ?2 WHERE id = ?3",
+            params![art_path, now_secs, release_id],
+        )?;
+        Ok(())
+    }
+
+    /// Updates an already-indexed track in place after `retag` or tag `undo`, keeping its
+    /// existing `release_id` (unless album/album_artist changed) and never injecting new
+    /// path-inferred attributes.
+    pub fn refresh_retagged_track(
+        &mut self,
+        track_id: i64,
+        track: &ScannedTrack,
+        now_secs: i64,
+    ) -> Result<(), StoreError> {
+        let tx = self.conn.transaction()?;
+        let (existing_release_id, existing_album, existing_album_artist): (i64, String, String) =
+            tx.query_row(
+                "SELECT t.release_id, r.title, r.album_artist
+                 FROM tracks t JOIN releases r ON r.id = t.release_id
+                 WHERE t.id = ?1",
+                [track_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+
+        let release_id =
+            if existing_album == track.album && existing_album_artist == track.album_artist {
+                let label_folded = track.label.as_deref().map(fold_search_text);
+                tx.execute(
+                    "UPDATE releases SET
+                    year = ?1,
+                    original_year = COALESCE(?2, original_year),
+                    label = ?3,
+                    label_folded = ?4,
+                    catalog_number = ?5,
+                    updated_at = ?6
+                 WHERE id = ?7",
+                    params![
+                        track.year,
+                        track.original_year,
+                        track.label,
+                        label_folded,
+                        track.catalog_number,
+                        now_secs,
+                        existing_release_id,
+                    ],
+                )?;
+                existing_release_id
+            } else {
+                upsert_release(&tx, track, now_secs)?
+            };
+
+        let work_id = match &track.work {
+            Some(work_title) => Some(upsert_work(
+                &tx,
+                work_title,
+                track.work_composer.as_deref(),
+                track.mb_work_id.as_deref(),
+            )?),
+            None => None,
+        };
+
+        let title_folded = fold_search_text(&track.title);
+        let artist_folded = fold_search_text(&track.artist);
+        let album_artist_folded = fold_search_text(&track.album_artist);
+        let album_folded = fold_search_text(&track.album);
+        let genre_folded = track.genre.as_deref().map(fold_search_text);
+        let movement_folded = track.movement.as_deref().map(fold_search_text);
+
+        tx.execute(
+            "UPDATE tracks SET
+                release_id = ?1, work_id = ?2, size_bytes = ?3, mtime_secs = ?4, head_hash = ?5,
+                title = ?6, title_folded = ?7, artist = ?8, artist_folded = ?9,
+                album_artist = ?10, album_artist_folded = ?11, album = ?12, album_folded = ?13,
+                genre = ?14, genre_folded = ?15, disc_number = ?16, disc_total = ?17,
+                track_number = ?18, track_total = ?19, movement = ?20, movement_folded = ?21,
+                movement_number = ?22, year = ?23, isrc = ?24, updated_at = ?25
+             WHERE id = ?26",
+            params![
+                release_id,
+                work_id,
+                track.size_bytes as i64,
+                track.mtime_secs,
+                track.head_hash,
+                track.title,
+                title_folded,
+                track.artist,
+                artist_folded,
+                track.album_artist,
+                album_artist_folded,
+                track.album,
+                album_folded,
+                track.genre,
+                genre_folded,
+                track.disc_number.map(i64::from),
+                track.disc_total.map(i64::from),
+                track.track_number.map(i64::from),
+                track.track_total.map(i64::from),
+                track.movement,
+                movement_folded,
+                track.movement_number.map(i64::from),
+                track.year,
+                track.isrc,
+                now_secs,
+                track_id,
+            ],
+        )?;
+
+        tx.execute(
+            "UPDATE releases SET
+                year = (SELECT MIN(year) FROM tracks WHERE release_id = releases.id AND missing = 0),
+                updated_at = ?1
+             WHERE id = ?2",
+            params![now_secs, release_id],
+        )?;
+
+        replace_track_credits_and_fts(
+            &tx,
+            track_id,
+            track,
+            &title_folded,
+            &artist_folded,
+            &album_artist_folded,
+            &album_folded,
+            genre_folded.as_deref(),
+            movement_folded.as_deref(),
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn record_undo_batch(
+        &mut self,
+        kind: &str,
+        summary: &str,
+        ops: &[(String, String)],
+        now_secs: i64,
+    ) -> Result<i64, StoreError> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO undo_batches (kind, summary, created_at) VALUES (?1, ?2, ?3)",
+            params![kind, summary, now_secs],
+        )?;
+        let batch_id = tx.last_insert_rowid();
+        for (idx, (op_kind, payload_json)) in ops.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO undo_ops (batch_id, seq, op_kind, payload_json) VALUES (?1, ?2, ?3, ?4)",
+                params![batch_id, idx as i64, op_kind, payload_json],
+            )?;
+        }
+        tx.commit()?;
+        Ok(batch_id)
+    }
+
+    pub fn list_undo_batches(&self, limit: usize) -> Result<Vec<UndoBatchInfo>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT b.id, b.kind, b.summary, b.created_at, b.undone_at,
+                    (SELECT COUNT(*) FROM undo_ops o WHERE o.batch_id = b.id) AS op_count
+             FROM undo_batches b
+             ORDER BY b.id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |row| {
+            let count: i64 = row.get(5)?;
+            Ok(UndoBatchInfo {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                summary: row.get(2)?,
+                created_at: row.get(3)?,
+                undone_at: row.get(4)?,
+                op_count: count.max(0) as usize,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn load_undo_batch(
+        &self,
+        batch_id: Option<i64>,
+    ) -> Result<Option<(UndoBatchInfo, Vec<UndoOpRecord>)>, StoreError> {
+        let info = match batch_id {
+            Some(id) => self
+                .conn
+                .query_row(
+                    "SELECT b.id, b.kind, b.summary, b.created_at, b.undone_at,
+                            (SELECT COUNT(*) FROM undo_ops o WHERE o.batch_id = b.id) AS op_count
+                     FROM undo_batches b WHERE b.id = ?1",
+                    [id],
+                    |row| {
+                        let count: i64 = row.get(5)?;
+                        Ok(UndoBatchInfo {
+                            id: row.get(0)?,
+                            kind: row.get(1)?,
+                            summary: row.get(2)?,
+                            created_at: row.get(3)?,
+                            undone_at: row.get(4)?,
+                            op_count: count.max(0) as usize,
+                        })
+                    },
+                )
+                .optional()?,
+            None => self
+                .conn
+                .query_row(
+                    "SELECT b.id, b.kind, b.summary, b.created_at, b.undone_at,
+                            (SELECT COUNT(*) FROM undo_ops o WHERE o.batch_id = b.id) AS op_count
+                     FROM undo_batches b
+                     WHERE b.undone_at IS NULL
+                     ORDER BY b.id DESC
+                     LIMIT 1",
+                    [],
+                    |row| {
+                        let count: i64 = row.get(5)?;
+                        Ok(UndoBatchInfo {
+                            id: row.get(0)?,
+                            kind: row.get(1)?,
+                            summary: row.get(2)?,
+                            created_at: row.get(3)?,
+                            undone_at: row.get(4)?,
+                            op_count: count.max(0) as usize,
+                        })
+                    },
+                )
+                .optional()?,
+        };
+
+        let Some(info) = info else {
+            return Ok(None);
+        };
+
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, op_kind, payload_json FROM undo_ops WHERE batch_id = ?1 ORDER BY seq DESC",
+        )?;
+        let rows = stmt.query_map([info.id], |row| {
+            Ok(UndoOpRecord {
+                seq: row.get(0)?,
+                op_kind: row.get(1)?,
+                payload_json: row.get(2)?,
+            })
+        })?;
+        let mut ops = Vec::new();
+        for row in rows {
+            ops.push(row?);
+        }
+        Ok(Some((info, ops)))
+    }
+
+    pub fn mark_undo_batch_undone(
+        &mut self,
+        batch_id: i64,
+        now_secs: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE undo_batches SET undone_at = ?1 WHERE id = ?2",
+            params![now_secs, batch_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_all_present_releases(&self) -> Result<Vec<ReleaseDetail>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT r.id FROM releases r
+             JOIN tracks t ON t.release_id = r.id
+             WHERE t.missing = 0
+             ORDER BY r.id",
+        )?;
+        let ids: Vec<i64> = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(detail) = self.load_release_detail(id, false)? {
+                out.push(detail);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn load_track_detail(&self, track_id: i64) -> Result<Option<TrackDetail>, StoreError> {
+        let track = self
+            .conn
+            .query_row(
+                "SELECT t.id, t.release_id, t.rel_path, t.size_bytes, t.head_hash, t.title, t.artist,
+                        t.album_artist, t.album, t.genre, t.disc_number, t.disc_total,
+                        t.track_number, t.track_total, w.title, t.movement, t.movement_number,
+                        COALESCE(t.year, r.year), t.length_ms, t.format, t.lossless,
+                        t.sample_rate, t.bit_depth, t.channels, t.bitrate_kbps,
+                        t.isrc, t.mb_recording_id, t.mb_track_id, t.acoustid_id,
+                        t.provenance_source, t.provenance_confidence, t.missing
+                 FROM tracks t
+                 JOIN releases r ON r.id = t.release_id
+                 LEFT JOIN works w ON w.id = t.work_id
+                 WHERE t.id = ?1",
+                [track_id],
+                |row| {
+                    let size: i64 = row.get(3)?;
+                    let length_ms: i64 = row.get(18)?;
+                    let lossless: i64 = row.get(20)?;
+                    let prov_raw: String = row.get(29)?;
+                    let missing: i64 = row.get(31)?;
+                    Ok(TrackDetail {
+                        id: row.get(0)?,
+                        release_id: row.get(1)?,
+                        rel_path: row.get(2)?,
+                        size_bytes: size.max(0) as u64,
+                        head_hash: row.get(4)?,
+                        title: row.get(5)?,
+                        artist: row.get(6)?,
+                        album_artist: row.get(7)?,
+                        album: row.get(8)?,
+                        genre: row.get(9)?,
+                        disc_number: row.get::<_, Option<i64>>(10)?.map(|v| v as u32),
+                        disc_total: row.get::<_, Option<i64>>(11)?.map(|v| v as u32),
+                        track_number: row.get::<_, Option<i64>>(12)?.map(|v| v as u32),
+                        track_total: row.get::<_, Option<i64>>(13)?.map(|v| v as u32),
+                        work: row.get(14)?,
+                        movement: row.get(15)?,
+                        movement_number: row.get::<_, Option<i64>>(16)?.map(|v| v as u32),
+                        year: row.get(17)?,
+                        length_ms: length_ms.max(0) as u64,
+                        format: row.get(19)?,
+                        lossless: lossless != 0,
+                        sample_rate: row.get::<_, Option<i64>>(21)?.map(|v| v as u32),
+                        bit_depth: row.get::<_, Option<i64>>(22)?.map(|v| v as u8),
+                        channels: row.get::<_, Option<i64>>(23)?.map(|v| v as u8),
+                        bitrate_kbps: row.get::<_, Option<i64>>(24)?.map(|v| v as u32),
+                        isrc: row.get(25)?,
+                        mb_recording_id: row.get(26)?,
+                        mb_track_id: row.get(27)?,
+                        acoustid_id: row.get(28)?,
+                        provenance: Provenance {
+                            source: prov_raw.parse().unwrap_or(ProvenanceSource::Local),
+                            confidence: row.get(30)?,
+                        },
+                        missing: missing != 0,
+                        credits: Vec::new(),
+                        attrs: BTreeMap::new(),
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut track) = track else {
+            return Ok(None);
+        };
+        track.credits = self.load_track_credits(track.id)?;
+        track.attrs = self.load_track_attrs(track.id)?;
+        Ok(Some(track))
     }
 
     pub fn query_tracks(
@@ -753,6 +1192,33 @@ fn upsert_scanned_track(
         }
     };
 
+    replace_track_credits_and_fts(
+        tx,
+        track_id,
+        track,
+        &title_folded,
+        &artist_folded,
+        &album_artist_folded,
+        &album_folded,
+        genre_folded.as_deref(),
+        movement_folded.as_deref(),
+    )?;
+
+    Ok(was_insert)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_track_credits_and_fts(
+    tx: &rusqlite::Transaction<'_>,
+    track_id: i64,
+    track: &ScannedTrack,
+    title_folded: &str,
+    artist_folded: &str,
+    album_artist_folded: &str,
+    album_folded: &str,
+    genre_folded: Option<&str>,
+    movement_folded: Option<&str>,
+) -> Result<(), StoreError> {
     tx.execute("DELETE FROM credits WHERE track_id = ?1", [track_id])?;
     let mut credit_names = Vec::with_capacity(track.credits.len());
     for credit in &track.credits {
@@ -777,7 +1243,7 @@ fn upsert_scanned_track(
     let credits_fts = credit_names.join(" ");
     let work_fts = [
         track.work.as_deref().map(fold_search_text),
-        movement_folded.clone(),
+        movement_folded.map(str::to_owned),
     ]
     .into_iter()
     .flatten()
@@ -806,7 +1272,7 @@ fn upsert_scanned_track(
         ],
     )?;
 
-    Ok(was_insert)
+    Ok(())
 }
 
 fn upsert_release(

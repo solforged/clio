@@ -1,9 +1,15 @@
-use clap::{Parser, Subcommand, ValueEnum};
-use clio::config::LoadedConfig;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use clio::config::{LoadedConfig, PathPreset};
 use clio::model::{CreditRole, ReleaseDetail, ReleaseRow, TrackRow};
+use clio::ops::{
+    AttrEdit, AttrScope, OrganizePlan, RetagPlan, apply_attr, apply_organize, apply_retag,
+    apply_undo, plan_organize, plan_retag,
+};
 use clio::query::Query;
 use clio::scan::{ScanOptions, ScanReport, scan_library};
-use clio::store::{ListOptions, SortBy, Store};
+use clio::store::{ListOptions, SortBy, Store, UndoBatchInfo};
+use clio::tags::{FieldEdit, TagPatch};
+use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -21,6 +27,10 @@ struct Cli {
     /// Path to library.db (defaults to local data dir or CLIO_DB).
     #[arg(long, global = true)]
     db: Option<PathBuf>,
+
+    /// Override the configured library root directory.
+    #[arg(long, global = true)]
+    root: Option<PathBuf>,
 
     /// Emit machine-readable JSON output.
     #[arg(long, global = true)]
@@ -57,6 +67,86 @@ impl From<SortArg> for SortBy {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum PresetArg {
+    Simple,
+    #[value(name = "nas-depth5")]
+    NasDepth5,
+}
+
+impl From<PresetArg> for PathPreset {
+    fn from(value: PresetArg) -> Self {
+        match value {
+            PresetArg::Simple => Self::Simple,
+            PresetArg::NasDepth5 => Self::NasDepth5,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct RetagArgs {
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    artist: Option<String>,
+    #[arg(long)]
+    album_artist: Option<String>,
+    #[arg(long)]
+    album: Option<String>,
+    #[arg(long)]
+    genre: Option<String>,
+    #[arg(long)]
+    year: Option<i32>,
+    #[arg(long)]
+    original_year: Option<i32>,
+    #[arg(long)]
+    track: Option<u32>,
+    #[arg(long)]
+    track_total: Option<u32>,
+    #[arg(long)]
+    disc: Option<u32>,
+    #[arg(long)]
+    disc_total: Option<u32>,
+    #[arg(long)]
+    work: Option<String>,
+    #[arg(long)]
+    movement: Option<String>,
+    #[arg(long)]
+    movement_number: Option<u32>,
+    #[arg(long)]
+    composer: Option<String>,
+    #[arg(long)]
+    original_composer: Option<String>,
+    #[arg(long)]
+    conductor: Option<String>,
+    #[arg(long)]
+    arranger: Option<String>,
+    #[arg(long)]
+    lyricist: Option<String>,
+    #[arg(long)]
+    producer: Option<String>,
+    #[arg(long)]
+    engineer: Option<String>,
+    #[arg(long)]
+    label: Option<String>,
+    #[arg(long)]
+    catalog_number: Option<String>,
+    #[arg(long)]
+    isrc: Option<String>,
+    /// Clear a tag field (repeatable, e.g. `--clear genre --clear work`).
+    #[arg(long = "clear")]
+    clear: Vec<String>,
+    /// Preview tag diffs without modifying files.
+    #[arg(long)]
+    dry_run: bool,
+    /// Apply changes without prompting for confirmation.
+    #[arg(short = 'y', long)]
+    yes: bool,
+    /// Query terms selecting tracks to retag.
+    #[arg(allow_hyphen_values = true)]
+    terms: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Print resolved configuration and local state paths.
@@ -64,6 +154,7 @@ enum Command {
     /// Parse a query expression and print its AST.
     Query {
         /// Query terms (e.g. `composer:beethoven year:1990s`).
+        #[arg(allow_hyphen_values = true)]
         terms: Vec<String>,
     },
     /// Index an existing library root non-invasively.
@@ -95,6 +186,7 @@ enum Command {
         #[arg(long)]
         include_missing: bool,
         /// Query terms (empty matches the full library).
+        #[arg(allow_hyphen_values = true)]
         terms: Vec<String>,
     },
     /// Show detailed metadata for releases and tracks matching a query.
@@ -106,16 +198,56 @@ enum Command {
         #[arg(long)]
         include_missing: bool,
         /// Query terms selecting releases or tracks to inspect.
+        #[arg(allow_hyphen_values = true)]
         terms: Vec<String>,
+    },
+    /// Preview and apply folder/filename organization rules.
+    Organize {
+        /// Override the configured layout preset (`simple` or `nas-depth5`).
+        #[arg(long, value_enum)]
+        preset: Option<PresetArg>,
+        /// Preview planned moves without touching files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply planned moves without prompting.
+        #[arg(short = 'y', long)]
+        yes: bool,
+        /// Query terms (empty organizes the entire library).
+        #[arg(allow_hyphen_values = true)]
+        terms: Vec<String>,
+    },
+    /// Edit embedded audio tags and refresh SQLite in an undoable batch.
+    Retag(Box<RetagArgs>),
+    /// Set or unset SQLite flexible attributes on matching releases or tracks.
+    Attr {
+        /// Attribute assignment in `key=value` form (repeatable).
+        #[arg(short = 's', long = "set")]
+        set: Vec<String>,
+        /// Attribute key to remove (repeatable).
+        #[arg(short = 'u', long = "unset")]
+        unset: Vec<String>,
+        /// Target matching tracks instead of releases (default: releases).
+        #[arg(long)]
+        tracks: bool,
+        /// Query terms selecting releases or tracks.
+        #[arg(allow_hyphen_values = true)]
+        terms: Vec<String>,
+    },
+    /// Undo a prior organize, retag, or attr batch (or list recent batches).
+    Undo {
+        /// List recent undoable batches instead of reverting one.
+        #[arg(long)]
+        list: bool,
+        /// Maximum batches to show with `--list`.
+        #[arg(short = 'n', long, default_value_t = 20)]
+        limit: usize,
+        /// Specific batch ID to revert (defaults to the latest active batch).
+        batch_id: Option<i64>,
     },
     /// Import incoming files into the library (Slice 3).
     Import { paths: Vec<PathBuf> },
     /// Resolve queued uncertain matches interactively (Slice 3).
     Review,
-    /// Preview and apply folder/filename organization rules (Slice 2).
-    Organize { terms: Vec<String> },
-    /// Undo a prior mutation batch (Slice 2).
-    Undo { batch_id: Option<String> },
     /// Play tracks matching a query (Slice 4).
     Play { terms: Vec<String> },
     /// Toggle pause on active playback (Slice 4).
@@ -151,8 +283,11 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    let loaded =
+    let mut loaded =
         LoadedConfig::load(cli.config.as_deref(), cli.db.as_deref()).map_err(|e| e.to_string())?;
+    if let Some(root) = cli.root {
+        loaded.config.library.root = root;
+    }
 
     match cli.command {
         Command::Config => {
@@ -277,10 +412,231 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Organize {
+            preset,
+            dry_run,
+            yes,
+            terms,
+        } => {
+            if let Some(p) = preset {
+                loaded.config.library.preset = p.into();
+            }
+            let query = Query::parse(&terms.join(" ")).map_err(|e| e.to_string())?;
+            let mut store = Store::open(&loaded.paths.database_file).map_err(|e| e.to_string())?;
+            let root = loaded.config.library.root.clone();
+            let plan =
+                plan_organize(&store, &loaded.config, &root, &query).map_err(|e| e.to_string())?;
+
+            if dry_run {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    print_organize_plan(&plan);
+                }
+                return Ok(());
+            }
+
+            if !plan.conflicts.is_empty() {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    print_organize_plan(&plan);
+                }
+                return Err(format!(
+                    "aborted due to {} conflict(s)",
+                    plan.conflicts.len()
+                ));
+            }
+
+            if plan.moves.is_empty() && plan.cover_moves.is_empty() {
+                if cli.json {
+                    let res =
+                        apply_organize(&mut store, &root, &plan).map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!(
+                        "Everything already matches the layout ({} unchanged).",
+                        plan.unchanged
+                    );
+                }
+                return Ok(());
+            }
+
+            if !yes {
+                print_organize_plan(&plan);
+                if !confirm_prompt(&format!(
+                    "Apply {} move(s) and {} cover move(s)?",
+                    plan.moves.len(),
+                    plan.cover_moves.len()
+                ))? {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+            }
+
+            let res = apply_organize(&mut store, &root, &plan).map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Organized {} track(s) and {} cover(s) ({} unchanged). Undo with: clio undo {}",
+                    res.moved_tracks,
+                    res.moved_covers,
+                    res.unchanged,
+                    res.batch_id.unwrap_or(0)
+                );
+            }
+            Ok(())
+        }
+        Command::Retag(args) => {
+            let patch = build_tag_patch(&args)?;
+            let query = Query::parse(&args.terms.join(" ")).map_err(|e| e.to_string())?;
+            let mut store = Store::open(&loaded.paths.database_file).map_err(|e| e.to_string())?;
+            let root = loaded.config.library.root.clone();
+            let plan = plan_retag(&store, &loaded.config, &root, &query, &patch)
+                .map_err(|e| e.to_string())?;
+
+            if args.dry_run {
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    print_retag_plan(&plan);
+                }
+                return Ok(());
+            }
+
+            if plan.edits.is_empty() {
+                if cli.json {
+                    let res = apply_retag(&mut store, &root, &plan).map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    println!("No tag changes needed ({} unchanged).", plan.unchanged);
+                }
+                return Ok(());
+            }
+
+            if !args.yes {
+                print_retag_plan(&plan);
+                if !confirm_prompt(&format!("Write tags to {} track(s)?", plan.edits.len()))? {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+            }
+
+            let res = apply_retag(&mut store, &root, &plan).map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Retagged {} track(s) ({} unchanged). Undo with: clio undo {}",
+                    res.updated_tracks,
+                    res.unchanged,
+                    res.batch_id.unwrap_or(0)
+                );
+            }
+            Ok(())
+        }
+        Command::Attr {
+            set,
+            unset,
+            tracks,
+            terms,
+        } => {
+            let mut edits = Vec::new();
+            for item in &set {
+                edits.push(AttrEdit::parse_set(item).map_err(|e| e.to_string())?);
+            }
+            for key in &unset {
+                edits.push(AttrEdit::unset(key).map_err(|e| e.to_string())?);
+            }
+            let query = Query::parse(&terms.join(" ")).map_err(|e| e.to_string())?;
+            let mut store = Store::open(&loaded.paths.database_file).map_err(|e| e.to_string())?;
+            let scope = if tracks {
+                AttrScope::Tracks
+            } else {
+                AttrScope::Releases
+            };
+            let res = apply_attr(&mut store, &loaded.config, &query, scope, &edits)
+                .map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else if res.changes.is_empty() {
+                println!("No attribute changes.");
+            } else {
+                for ch in &res.changes {
+                    let before = ch.before.as_deref().unwrap_or("<none>");
+                    let after = ch.after.as_deref().unwrap_or("<unset>");
+                    println!(
+                        "  [{}] {} · {}: {before} -> {after}",
+                        ch.scope, ch.label, ch.key
+                    );
+                }
+                if let Some(id) = res.batch_id {
+                    println!("Recorded batch #{id}. Undo with: clio undo {id}");
+                }
+            }
+            Ok(())
+        }
+        Command::Undo {
+            list,
+            limit,
+            batch_id,
+        } => {
+            let mut store = Store::open(&loaded.paths.database_file).map_err(|e| e.to_string())?;
+            if list {
+                let batches = store.list_undo_batches(limit).map_err(|e| e.to_string())?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&batches).map_err(|e| e.to_string())?
+                    );
+                } else {
+                    print_undo_batches(&batches);
+                }
+                return Ok(());
+            }
+
+            let root = loaded.config.library.root.clone();
+            let res = apply_undo(&mut store, &root, batch_id).map_err(|e| e.to_string())?;
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!(
+                    "Undid batch #{} ({}) — reverted {} operation(s).",
+                    res.batch.id, res.batch.summary, res.reverted_ops
+                );
+            }
+            Ok(())
+        }
         Command::Import { .. }
         | Command::Review
-        | Command::Organize { .. }
-        | Command::Undo { .. }
         | Command::Play { .. }
         | Command::Pause
         | Command::Next
@@ -292,6 +648,195 @@ fn run(cli: Cli) -> Result<(), String> {
         | Command::Player => {
             Err("not implemented yet — see docs/design.md for the slice plan".to_string())
         }
+    }
+}
+
+fn build_tag_patch(args: &RetagArgs) -> Result<TagPatch, String> {
+    let mut patch = TagPatch::default();
+    if let Some(v) = &args.title {
+        patch.title = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.artist {
+        patch.artist = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.album_artist {
+        patch.album_artist = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.album {
+        patch.album = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.genre {
+        patch.genre = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = args.year {
+        patch.year = FieldEdit::Set(v);
+    }
+    if let Some(v) = args.original_year {
+        patch.original_year = FieldEdit::Set(v);
+    }
+    if let Some(v) = args.track {
+        patch.track_number = FieldEdit::Set(v);
+    }
+    if let Some(v) = args.track_total {
+        patch.track_total = FieldEdit::Set(v);
+    }
+    if let Some(v) = args.disc {
+        patch.disc_number = FieldEdit::Set(v);
+    }
+    if let Some(v) = args.disc_total {
+        patch.disc_total = FieldEdit::Set(v);
+    }
+    if let Some(v) = &args.work {
+        patch.work = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.movement {
+        patch.movement = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = args.movement_number {
+        patch.movement_number = FieldEdit::Set(v);
+    }
+    if let Some(v) = &args.composer {
+        patch.composer = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.original_composer {
+        patch.original_composer = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.conductor {
+        patch.conductor = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.arranger {
+        patch.arranger = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.lyricist {
+        patch.lyricist = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.producer {
+        patch.producer = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.engineer {
+        patch.engineer = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.label {
+        patch.label = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.catalog_number {
+        patch.catalog_number = FieldEdit::Set(v.clone());
+    }
+    if let Some(v) = &args.isrc {
+        patch.isrc = FieldEdit::Set(v.clone());
+    }
+
+    for field in &args.clear {
+        match field.to_ascii_lowercase().as_str() {
+            "title" => patch.title = FieldEdit::Clear,
+            "artist" => patch.artist = FieldEdit::Clear,
+            "album_artist" | "album-artist" | "albumartist" => {
+                patch.album_artist = FieldEdit::Clear
+            }
+            "album" => patch.album = FieldEdit::Clear,
+            "genre" => patch.genre = FieldEdit::Clear,
+            "year" => patch.year = FieldEdit::Clear,
+            "original_year" | "original-year" => patch.original_year = FieldEdit::Clear,
+            "track" | "track_number" => patch.track_number = FieldEdit::Clear,
+            "track_total" | "track-total" => patch.track_total = FieldEdit::Clear,
+            "disc" | "disc_number" => patch.disc_number = FieldEdit::Clear,
+            "disc_total" | "disc-total" => patch.disc_total = FieldEdit::Clear,
+            "work" => patch.work = FieldEdit::Clear,
+            "movement" => patch.movement = FieldEdit::Clear,
+            "movement_number" | "movement-number" => patch.movement_number = FieldEdit::Clear,
+            "composer" => patch.composer = FieldEdit::Clear,
+            "original_composer" | "original-composer" => patch.original_composer = FieldEdit::Clear,
+            "conductor" => patch.conductor = FieldEdit::Clear,
+            "arranger" => patch.arranger = FieldEdit::Clear,
+            "lyricist" => patch.lyricist = FieldEdit::Clear,
+            "producer" => patch.producer = FieldEdit::Clear,
+            "engineer" => patch.engineer = FieldEdit::Clear,
+            "label" => patch.label = FieldEdit::Clear,
+            "catalog_number" | "catalog-number" => patch.catalog_number = FieldEdit::Clear,
+            "isrc" => patch.isrc = FieldEdit::Clear,
+            other => return Err(format!("unknown tag field for --clear: `{other}`")),
+        }
+    }
+
+    Ok(patch)
+}
+
+fn confirm_prompt(question: &str) -> Result<bool, String> {
+    if !io::stdin().is_terminal() {
+        return Err("refusing to modify files without a TTY (pass --yes or --dry-run)".to_string());
+    }
+    print!("{question} [y/N] ");
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    io::stdin()
+        .read_line(&mut line)
+        .map_err(|e| e.to_string())?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn print_organize_plan(plan: &OrganizePlan) {
+    if !plan.conflicts.is_empty() {
+        println!("Conflicts ({}):", plan.conflicts.len());
+        for conflict in &plan.conflicts {
+            println!("  ! {conflict}");
+        }
+    }
+    if plan.moves.is_empty() && plan.cover_moves.is_empty() {
+        println!("No moves planned ({} unchanged).", plan.unchanged);
+        return;
+    }
+    println!(
+        "Planned moves: {} track(s), {} cover(s) ({} unchanged):",
+        plan.moves.len(),
+        plan.cover_moves.len(),
+        plan.unchanged
+    );
+    for mv in &plan.moves {
+        println!("  {} -> {}", mv.from_rel, mv.to_rel);
+    }
+    for cmv in &plan.cover_moves {
+        println!("  [cover] {} -> {}", cmv.from_rel, cmv.to_rel);
+    }
+}
+
+fn print_retag_plan(plan: &RetagPlan) {
+    if plan.edits.is_empty() {
+        println!("No tag edits planned ({} unchanged).", plan.unchanged);
+        return;
+    }
+    println!(
+        "Planned tag writes: {} track(s) ({} unchanged):",
+        plan.edits.len(),
+        plan.unchanged
+    );
+    for edit in &plan.edits {
+        println!("  {}", edit.rel_path);
+        for diff in &edit.diffs {
+            let before = diff.before.as_deref().unwrap_or("<none>");
+            let after = diff.after.as_deref().unwrap_or("<clear>");
+            println!("    {}: {before} -> {after}", diff.field);
+        }
+    }
+}
+
+fn print_undo_batches(batches: &[UndoBatchInfo]) {
+    if batches.is_empty() {
+        println!("No undo batches recorded.");
+        return;
+    }
+    for b in batches {
+        let state = if b.undone_at.is_some() {
+            "undone"
+        } else {
+            "active"
+        };
+        println!(
+            "  #{:<4} [{:<8}] {:<6}  {} ({} op(s))",
+            b.id, b.kind, state, b.summary, b.op_count
+        );
     }
 }
 
