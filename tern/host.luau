@@ -1,88 +1,67 @@
 --!strict
 -- Clio Tern host half.
--- Maintains a single streaming `clio events --jsonl` connection to feed both
--- the `clio/now-playing` chrome widget (with live progress + hover card actions)
--- and any open `clio.player` host blocks with zero polling when idle.
+--
+-- Keeps one `clio events --jsonl` stream open and draws the `clio/now-playing` chrome
+-- widget from it. Nothing runs while Clio is idle; a timer ticks once a second only while a
+-- track plays. The full player is `clio player`, a TSP surface that window.luau opens.
 
-local ui = tern.ui
+type PlayState = "playing" | "paused" | "stopped"
+type RepeatMode = "off" | "all" | "one"
 
-type QueueEntry = {
-	track_id: number,
-	release_id: number,
-	rel_path: string,
+-- The event stream: `connecting` until its first event, `live` while it speaks, `offline`
+-- while a reconnect waits out its backoff. `lastFailure` says why the last stream ended.
+type Link = "connecting" | "live" | "offline"
+
+-- `queue_changed` refreshes. At most one `clio status --json` runs; a `queue_changed` that
+-- arrives meanwhile asks for exactly one more run when it ends.
+type Refresh = "idle" | "running" | "rerun"
+
+type Track = {
 	title: string,
 	artist: string,
-	album_artist: string,
 	album: string,
-	idiom: string,
-	disc_number: number?,
-	track_number: number?,
-	length_ms: number,
+	lengthMs: number,
 	format: string,
 }
 
-type PlaybackSnapshot = {
-	state: string,
-	current: QueueEntry?,
+-- What the daemon last said, parsed once at the edge. The track was `positionMs` in at
+-- `anchorMs` (unix milliseconds), so where it is now is that plus the time since.
+type Snapshot = {
+	state: PlayState,
+	track: Track?,
 	cursor: number?,
-	queue_len: number,
-	position_ms: number,
-	anchor_unix_ms: number,
+	queueLen: number,
+	positionMs: number,
+	anchorMs: number,
 	volume: number,
-	["repeat"]: string,
-	backend: string,
+	repeatMode: RepeatMode,
 }
 
-type ReleaseRow = {
-	id: number,
-	title: string,
-	album_artist: string,
-	year: number?,
-	idiom: string,
-	track_count: number,
-	total_length_ms: number,
-	formats: { string },
-	missing_tracks: number,
-}
+local WIDGET_ID = "now-playing"
+local PLAYER_URL = "tern-clio:player"
+local INITIAL_BACKOFF_MS = 1000
+local MAX_BACKOFF_MS = 10000
+local VOLUME_STEP_PCT = 5
+local BAR_TEXT_MAX = 48
+-- A card row holds 200 characters; stay well inside it.
+local CARD_TEXT_MAX = 180
 
-type TrackRow = {
-	id: number,
-	release_id: number,
-	title: string,
-	artist: string,
-	album: string,
-	disc_number: number?,
-	track_number: number?,
-	year: number?,
-	length_ms: number,
-	format: string,
-	missing: boolean,
-}
-
-type PlayerState = {
-	tab: string,
-	query: string,
-	appliedQuery: string,
-	searchFocused: boolean,
-	releases: { ReleaseRow },
-	tracks: { TrackRow },
-	selectedRelease: string?,
-	selectedTrack: string?,
-	selectedQueue: string?,
-	note: string,
-	noteError: boolean,
-}
-
-local snapshot: PlaybackSnapshot? = nil
-local snapshotAtMs: number = 0
-local queueEntries: { QueueEntry } = {}
-local activeBlocks: { [number]: BlockCx } = {}
-
+local link: Link = "connecting"
+local lastFailure: string? = nil
+local snapshot: Snapshot? = nil
 local eventChild: Child? = nil
+-- The last stderr line of the current stream attempt, for the offline card; and the last
+-- line that was logged as a warning, so a daemon that stays down does not repeat itself.
+local lastStderr = ""
+local warnedStderr = ""
 local reconnectTimer: TimerHandle? = nil
 local tickTimer: TimerHandle? = nil
-local reconnectDelayMs: number = 1000
-local unloading: boolean = false
+local reconnectDelayMs = INITIAL_BACKOFF_MS
+local refresh: Refresh = "idle"
+-- Counts `state` events. A refresh that finds it moved was overtaken: the stream is the
+-- authority on order, so the refresh's snapshot is dropped.
+local stateSerial = 0
+local unloading = false
 
 local function formatDuration(ms: number): string
 	local total = math.floor(math.max(ms, 0) / 1000)
@@ -95,938 +74,556 @@ local function formatDuration(ms: number): string
 	return string.format("%d:%02d", mins, secs)
 end
 
-local function formatTrackNum(disc: number?, track: number?): string
-	if disc and disc > 1 and track then
-		return string.format("%d-%02d", disc, track)
-	elseif track then
-		return string.format("%02d", track)
-	end
-	return "--"
+local function plural(count: number, noun: string): string
+	return if count == 1 then `{count} {noun}` else `{count} {noun}s`
 end
 
-local function truncateText(text: string, maxLen: number): string
-	if #text <= maxLen or maxLen < 4 then
+-- Cuts to `maxChars` characters, ellipsis included, never inside a UTF-8 sequence.
+local function truncate(text: string, maxChars: number): string
+	local count, bad = utf8.len(text)
+	if count == nil then
+		-- Process output can be anything: keep what decodes.
+		text = string.sub(text, 1, (bad :: number) - 1)
+		count = utf8.len(text)
+	end
+	if (count :: number) <= maxChars then
 		return text
 	end
-	return string.sub(text, 1, maxLen - 1) .. "…"
+	local firstCut = utf8.offset(text, maxChars) :: number
+	return (string.gsub(string.sub(text, 1, firstCut - 1), "%s+$", "")) .. "…"
 end
 
-local function extrapolatedPosMs(): number
-	local snap = snapshot
-	if not snap then
-		return 0
+-- The last line of what `clio` printed to stderr, without its `clio: ` prefix; "" when none.
+local function lastLine(text: string): string
+	local last = ""
+	for line in string.gmatch(text, "[^\r\n]+") do
+		last = line
 	end
-	local base = snap.position_ms or 0
+	last = string.gsub(last, "^clio: ", "")
+	return last
+end
+
+local function failureText(res: ProcessResult): string
+	if res.timed_out then
+		return "clio timed out"
+	end
+	local line = lastLine(res.stderr)
+	if line == "" then
+		return `clio exited with status {res.status}`
+	end
+	return truncate(line, CARD_TEXT_MAX)
+end
+
+-- The wall clock, in unix milliseconds. Luau's `os.time` ticks in whole seconds, so the
+-- offset between it and the monotonic `tern.now` is bracketed instead: a reading of `s`
+-- seconds puts the offset in [s*1000 - now, s*1000 + 1000 - now), and readings taken at
+-- different points of a second intersect to a few milliseconds. A reading outside the
+-- bracket means the clock was set or the machine slept, so the bracket starts over.
+local offsetLoMs = -math.huge
+local offsetHiMs = math.huge
+
+local function sampleClock()
+	local mono = tern.now()
+	local floorMs = os.time() * 1000
+	local lo, hi = floorMs - mono, floorMs + 1000 - mono
+	if lo >= offsetHiMs or hi <= offsetLoMs then
+		offsetLoMs, offsetHiMs = lo, hi
+	else
+		offsetLoMs, offsetHiMs = math.max(offsetLoMs, lo), math.min(offsetHiMs, hi)
+	end
+end
+
+local function wallNowMs(): number
+	return tern.now() + (offsetLoMs + offsetHiMs) / 2
+end
+
+-- Readings every 125 ms for just over a second cross a whole-second tick, which narrows the
+-- bracket to 125 ms before a snapshot needs it; events and ticks keep narrowing it.
+local function calibrateClock(readingsLeft: number)
+	sampleClock()
+	if readingsLeft > 0 then
+		tern.timer(125, function()
+			calibrateClock(readingsLeft - 1)
+		end)
+	end
+end
+
+local function positionMs(snap: Snapshot): number
+	local pos = snap.positionMs
 	if snap.state == "playing" then
-		base += math.max(0, tern.now() - snapshotAtMs)
+		pos += math.max(0, wallNowMs() - snap.anchorMs)
 	end
-	if snap.current and snap.current.length_ms and snap.current.length_ms > 0 then
-		return math.min(base, snap.current.length_ms)
+	local track = snap.track
+	if track ~= nil and track.lengthMs > 0 then
+		pos = math.min(pos, track.lengthMs)
 	end
-	return base
+	return pos
 end
 
-local function playbackFraction(): number
-	local snap = snapshot
-	if not snap or not snap.current or not snap.current.length_ms or snap.current.length_ms <= 0 then
-		return 0
-	end
-	return math.clamp(extrapolatedPosMs() / snap.current.length_ms, 0, 1)
+local function str(value: any): string
+	return if type(value) == "string" then value else ""
 end
 
-local function renderAllBlocks()
-	for _, blockCx in activeBlocks do
-		blockCx:render()
+local function num(value: any, fallback: number): number
+	return if type(value) == "number" then value else fallback
+end
+
+local function parseTrack(raw: any): Track?
+	if type(raw) ~= "table" then
+		return nil
+	end
+	return {
+		title = str(raw.title),
+		artist = str(raw.artist),
+		album = str(raw.album),
+		lengthMs = num(raw.length_ms, 0),
+		format = str(raw.format),
+	}
+end
+
+local function parseSnapshot(raw: any): Snapshot?
+	if type(raw) ~= "table" or type(raw.anchor_unix_ms) ~= "number" then
+		return nil
+	end
+	local state = raw.state
+	if state ~= "playing" and state ~= "paused" and state ~= "stopped" then
+		return nil
+	end
+	local repeatMode = raw["repeat"]
+	return {
+		state = state,
+		track = parseTrack(raw.current),
+		cursor = if type(raw.cursor) == "number" then raw.cursor else nil,
+		queueLen = num(raw.queue_len, 0),
+		positionMs = num(raw.position_ms, 0),
+		anchorMs = raw.anchor_unix_ms,
+		volume = num(raw.volume, 1),
+		repeatMode = if repeatMode == "all" or repeatMode == "one" then repeatMode else "off",
+	}
+end
+
+-- What a raised error says, without the `runtime error: ` Tern puts in front of it.
+local function errorText(err: any): string
+	return (string.gsub(tostring(err), "^runtime error: ", ""))
+end
+
+-- Runs `clio` and hands `done` the result; one that cannot start (no `clio` on the PATH) is
+-- reported to `done` as a failed run, so callers' bookkeeping always completes.
+local function runClio(args: { string }, done: (res: ProcessResult) -> ())
+	local argv = { "clio" }
+	for _, arg in args do
+		table.insert(argv, arg)
+	end
+	local opts: ProcessOptions = { timeout_ms = 5000 }
+	local startError: string? = nil
+	xpcall(function()
+		tern.process.run(argv, opts, done)
+	end, function(err: any)
+		startError = errorText(err)
+	end)
+	if startError ~= nil then
+		tern.log.warn("could not run clio:", startError)
+		done({ status = -1, stdout = "", stderr = startError, timed_out = false })
 	end
 end
 
-local function stopTickTimer()
+local function stopTick()
 	if tickTimer then
 		tickTimer:cancel()
 		tickTimer = nil
 	end
 end
 
-local function ensureTickTimer()
-	if unloading then
-		return
-	end
+-- Ticks only while a track plays, and each tick lands just after the playhead crosses a
+-- whole second, so the clock on the widget flips with the music.
+local function startTick()
+	stopTick()
 	local snap = snapshot
-	if not snap or snap.state ~= "playing" then
-		stopTickTimer()
+	if unloading or link ~= "live" or snap == nil or snap.state ~= "playing" or snap.track == nil then
 		return
 	end
-	if tickTimer then
-		return
-	end
-	local function onTick()
+	local delayMs = math.max(20, math.floor(1010 - positionMs(snap) % 1000))
+	tickTimer = tern.timer(delayMs, function()
 		tickTimer = nil
-		if unloading then
-			return
-		end
-		if snapshot and snapshot.state == "playing" then
-			tern.chrome.refresh()
-			renderAllBlocks()
-			tickTimer = tern.timer(1000, onTick)
-		end
-	end
-	tickTimer = tern.timer(1000, onTick)
-end
-
-local function runClio(args: { string }, onDone: ((ProcessResult) -> ())?)
-	if tern.runtime.os == "ios" then
-		return
-	end
-	local argv = { "clio" }
-	for _, arg in args do
-		table.insert(argv, arg)
-	end
-	local ok, err = pcall(tern.process.run, argv, { timeout_ms = 5000 }, function(res)
-		if onDone then
-			onDone(res)
-		end
-	end)
-	if not ok then
-		tern.log.warn("clio command failed to spawn:", err)
-	end
-end
-
-local function refreshQueueSnapshot()
-	runClio({ "queue", "--json" }, function(res)
-		if res.status ~= 0 then
-			return
-		end
-		local ok, decoded = pcall(tern.json.decode, res.stdout)
-		if not ok or type(decoded) ~= "table" then
-			return
-		end
-		if type(decoded.snapshot) == "table" then
-			snapshot = decoded.snapshot :: PlaybackSnapshot
-			snapshotAtMs = tern.now()
-		end
-		if type(decoded.queue) == "table" then
-			queueEntries = decoded.queue :: { QueueEntry }
-		end
-		ensureTickTimer()
+		sampleClock()
 		tern.chrome.refresh()
-		renderAllBlocks()
+		startTick()
 	end)
 end
 
-local function connectEventStream()
-	if unloading or tern.runtime.os == "ios" then
+local function adopt(snap: Snapshot)
+	snapshot = snap
+	sampleClock()
+	startTick()
+	tern.chrome.refresh()
+end
+
+-- Ends the running refresh; true when another `queue_changed` asked for one more.
+local function finishRefresh(): boolean
+	local again = refresh == "rerun"
+	refresh = "idle"
+	return again
+end
+
+local function requestRefresh()
+	if refresh ~= "idle" then
+		refresh = "rerun"
 		return
 	end
-	if eventChild then
+	refresh = "running"
+	local issuedAt = stateSerial
+	-- `status` answers with the snapshot alone; `queue` would also send every queued track.
+	runClio({ "status", "--json" }, function(res)
+		local again = finishRefresh()
+		if link == "live" and stateSerial == issuedAt then
+			if res.status ~= 0 then
+				tern.log.warn("clio status --json failed:", failureText(res))
+			else
+				local ok, decoded = pcall(tern.json.decode, res.stdout)
+				local snap = if ok then parseSnapshot(decoded) else nil
+				if snap ~= nil then
+					adopt(snap)
+				else
+					tern.log.warn("clio status --json: unreadable snapshot")
+				end
+			end
+		end
+		if again and link == "live" then
+			requestRefresh()
+		end
+	end)
+end
+
+local connectEventStream: () -> ()
+
+local function scheduleReconnect()
+	local delayMs = reconnectDelayMs
+	reconnectDelayMs = math.min(delayMs * 2, MAX_BACKOFF_MS)
+	reconnectTimer = tern.timer(delayMs, function()
+		reconnectTimer = nil
+		connectEventStream()
+	end)
+end
+
+-- The stream ended or never started: show Clio offline, stop ticking, try again later. A
+-- daemon that stays down fails the same way at every retry; only the first is a warning.
+local function goOffline(why: string)
+	local repeated = why == lastFailure
+	link = "offline"
+	lastFailure = why
+	snapshot = nil
+	stopTick()
+	if repeated then
+		tern.log.debug("clio event stream is still down:", why)
+	else
+		tern.log.warn("clio event stream is down:", why)
+	end
+	tern.chrome.refresh()
+	scheduleReconnect()
+end
+
+local function markLive()
+	if link == "live" then
 		return
 	end
-	local ok, childOrErr = pcall(tern.process.spawn, { "clio", "events", "--jsonl" }, {
+	link = "live"
+	lastFailure = nil
+	warnedStderr = ""
+	reconnectDelayMs = INITIAL_BACKOFF_MS
+	tern.chrome.refresh()
+end
+
+local function onEventLine(line: string)
+	if line == "" then
+		return
+	end
+	local ok, ev = pcall(tern.json.decode, line)
+	if not ok or type(ev) ~= "table" then
+		tern.log.warn("clio events: unreadable line:", truncate(line, 120))
+		return
+	end
+	if ev.event == "state" then
+		local snap = parseSnapshot(ev.snapshot)
+		if snap == nil then
+			tern.log.warn("clio events: unreadable snapshot")
+			return
+		end
+		markLive()
+		stateSerial += 1
+		adopt(snap)
+	elseif ev.event == "queue_changed" then
+		markLive()
+		requestRefresh()
+	elseif ev.event == "error" then
+		markLive()
+		tern.log.warn("clio daemon error:", str(ev.message))
+	end
+end
+
+connectEventStream = function()
+	if unloading or eventChild ~= nil then
+		return
+	end
+	link = "connecting"
+	lastStderr = ""
+	tern.chrome.refresh()
+	local opts: SpawnOptions = {
 		split = "lines",
-		stdout = function(line: string)
+		stdout = onEventLine,
+		stderr = function(line: string)
 			if line == "" then
 				return
 			end
-			local decodedOk, ev = pcall(tern.json.decode, line)
-			if not decodedOk or type(ev) ~= "table" then
-				return
-			end
-			reconnectDelayMs = 1000
-			if ev.event == "state" and type(ev.snapshot) == "table" then
-				snapshot = ev.snapshot :: PlaybackSnapshot
-				snapshotAtMs = tern.now()
-				ensureTickTimer()
-				tern.chrome.refresh()
-				renderAllBlocks()
-			elseif ev.event == "queue_changed" then
-				refreshQueueSnapshot()
-			elseif ev.event == "error" and type(ev.message) == "string" then
-				tern.log.warn("clio daemon error:", ev.message)
+			lastStderr = lastLine(line)
+			if line == warnedStderr then
+				tern.log.debug("clio events:", line)
+			else
+				warnedStderr = line
+				tern.log.warn("clio events:", line)
 			end
 		end,
-		exit = function(_res: SpawnExit)
+		exit = function(res: SpawnExit)
 			eventChild = nil
 			if unloading then
 				return
 			end
-			local delay = reconnectDelayMs
-			reconnectDelayMs = math.min(reconnectDelayMs * 2, 10000)
-			reconnectTimer = tern.timer(delay, function()
-				reconnectTimer = nil
-				connectEventStream()
-			end)
+			if lastStderr ~= "" then
+				goOffline(truncate(lastStderr, CARD_TEXT_MAX))
+			elseif res.status == 0 then
+				goOffline("The Clio daemon closed the connection.")
+			else
+				goOffline(`clio events exited with status {res.status}`)
+			end
 		end,
-	})
+	}
+	local ok, childOrErr = pcall(tern.process.spawn, { "clio", "events", "--jsonl" }, opts)
 	if ok then
-		eventChild = childOrErr :: Child
-		refreshQueueSnapshot()
+		eventChild = childOrErr
 	else
-		tern.log.warn("could not start `clio events --jsonl`:", childOrErr)
-		local delay = reconnectDelayMs
-		reconnectDelayMs = math.min(reconnectDelayMs * 2, 10000)
-		reconnectTimer = tern.timer(delay, function()
-			reconnectTimer = nil
-			connectEventStream()
-		end)
+		goOffline(`could not start clio: {errorText(childOrErr)}`)
 	end
 end
 
--- Host chrome widget: `clio/now-playing`
-tern.chrome.widget("now-playing", {
-	name = "Clio Now Playing",
-	description = "Current track, progress, and playback controls from Clio",
-	icon = "play",
-	styles = { "text", "bar", "ring" },
-	render = function(_pane): WidgetView?
-		local snap = snapshot
-		if not snap or not snap.current then
-			return nil
-		end
-		local track = snap.current
-		local isPlaying = snap.state == "playing"
-		local isPaused = snap.state == "paused"
-		if not isPlaying and not isPaused then
-			return nil
-		end
-
-		local label = if track.artist ~= ""
-			then `{track.artist} — {track.title}`
-			else track.title
-		local posText = `{formatDuration(extrapolatedPosMs())} / {formatDuration(track.length_ms)}`
-		local curIdx = if snap.cursor ~= nil then snap.cursor + 1 else 0
-		local volPct = math.floor((snap.volume or 1) * 100 + 0.5)
-
-		local cardRows: { WidgetCardRow } = {
-			{
-				id = "track",
-				label = "Track",
-				text = truncateText(track.title, 180),
-				tone = if isPlaying then "accent" else "muted",
-				actions = {
-					{ id = "prev", label = "Prev" },
-					{ id = "toggle", label = if isPlaying then "Pause" else "Play" },
-					{ id = "next", label = "Next" },
-				},
-			},
-			{
-				id = "artist",
-				label = "Artist",
-				text = truncateText(track.artist, 180),
-			},
-			{
-				id = "album",
-				label = "Album",
-				text = truncateText(track.album, 180),
-			},
-			{
-				id = "progress",
-				label = "Time",
-				text = `{posText} · {string.upper(track.format)}`,
-				tone = "muted",
-			},
-			{
-				id = "queue",
-				label = "Queue",
-				text = `{curIdx}/{snap.queue_len} · repeat {snap["repeat"]} · vol {volPct}%`,
-				actions = {
-					{ id = "shuffle", label = "Shuffle" },
-					{ id = "stop", label = "Stop" },
-				},
-			},
-		}
-
-		return {
-			text = truncateText(label, 48),
-			icon = if isPlaying then "play" else "pause",
-			tone = if isPlaying then "accent" else "muted",
-			command = "plugin.clio.play-pause",
-			value = playbackFraction(),
-			card = cardRows,
-		}
-	end,
-})
-
-tern.on("widget_action", function(ev: WidgetActionEvent, _cx: EffectCx)
-	if ev.widget ~= "now-playing" then
+-- Retry: reconnect now instead of when the backoff ends. Does nothing while an attempt is
+-- already running.
+local function reconnectNow()
+	if link ~= "offline" then
 		return
 	end
-	if ev.act == "toggle" then
-		runClio({ "pause" }, nil)
-	elseif ev.act == "prev" then
-		runClio({ "prev" }, nil)
-	elseif ev.act == "next" then
-		runClio({ "next" }, nil)
-	elseif ev.act == "shuffle" then
-		runClio({ "queue", "--shuffle" }, nil)
-	elseif ev.act == "stop" then
-		runClio({ "stop" }, nil)
+	if reconnectTimer then
+		reconnectTimer:cancel()
+		reconnectTimer = nil
 	end
-end)
-
-local function nextRepeatMode(cur: string): string
-	if cur == "off" then
-		return "all"
-	elseif cur == "all" then
-		return "one"
-	end
-	return "off"
+	reconnectDelayMs = INITIAL_BACKOFF_MS
+	connectEventStream()
 end
 
-local function fetchLibrary(state: PlayerState, cx: BlockCx)
-	local query = state.query
-	local relArgs = { "ls", "--albums", "--limit", "250", "--json" }
-	local trArgs = { "ls", "--limit", "250", "--json" }
-	if query ~= "" then
-		table.insert(relArgs, query)
-		table.insert(trArgs, query)
-	end
-	runClio(relArgs, function(res)
-		if res.status == 0 then
-			local ok, rows = pcall(tern.json.decode, res.stdout)
-			if ok and type(rows) == "table" then
-				state.releases = rows :: { ReleaseRow }
-				state.appliedQuery = query
-				state.noteError = false
-				local found = false
-				if state.selectedRelease then
-					for _, r in state.releases do
-						if "r" .. tostring(r.id) == state.selectedRelease then
-							found = true
-							break
-						end
-					end
-				end
-				if not found then
-					state.selectedRelease = if #state.releases > 0 then "r" .. tostring(state.releases[1].id) else nil
-				end
-				cx:render()
-			end
-		else
-			local err = (res.stderr:gsub("^%s+", ""):gsub("%s+$", ""))
-			state.note = if err ~= "" then err else "Failed to query releases"
-			state.noteError = true
-			cx:render()
-		end
-	end)
-	runClio(trArgs, function(res)
-		if res.status == 0 then
-			local ok, rows = pcall(tern.json.decode, res.stdout)
-			if ok and type(rows) == "table" then
-				state.tracks = rows :: { TrackRow }
-				local found = false
-				if state.selectedTrack then
-					for _, t in state.tracks do
-						if "t" .. tostring(t.id) == state.selectedTrack then
-							found = true
-							break
-						end
-					end
-				end
-				if not found then
-					state.selectedTrack = if #state.tracks > 0 then "t" .. tostring(state.tracks[1].id) else nil
-				end
-				cx:render()
-			end
-		end
-	end)
+local function button(id: string, label: string): WidgetCardButton
+	return { id = id, label = label }
 end
 
-local function utf16Len(s: string): number
-	local count = 0
-	for _, cp in utf8.codes(s) do
-		count += if cp > 0xFFFF then 2 else 1
-	end
-	return count
+local function openPlayerRow(): WidgetCardRow
+	return {
+		id = "player",
+		label = "Library",
+		text = "Browse and queue music",
+		actions = { button("open_player", "Open player") },
+	}
 end
 
-local function removeLastChar(s: string): string
-	if s == "" then
-		return s
-	end
-	local lastPos = 1
-	for pos in utf8.codes(s) do
-		lastPos = pos
-	end
-	return string.sub(s, 1, lastPos - 1)
+local function connectingView(): WidgetView
+	return {
+		text = "Clio",
+		tone = "muted",
+		card = { { id = "status", label = "Status", text = "Connecting…", tone = "muted" } },
+	}
 end
 
-local function selectedIndexInList(ids: { string }, currentId: string?): number
-	if currentId then
-		for i, id in ids do
-			if id == currentId then
-				return i
-			end
-		end
+local function offlineView(why: string, retrying: boolean): WidgetView
+	local status: WidgetCardRow = {
+		id = "status",
+		label = "Status",
+		text = if retrying then "Reconnecting…" else "Disconnected",
+		tone = "error",
+	}
+	if not retrying then
+		status.actions = { button("retry", "Retry") }
 	end
-	return 1
+	local reason: WidgetCardRow = { id = "reason", label = "Reason", text = why, tone = "muted" }
+	return { text = "Clio offline", icon = "warn", tone = "error", card = { status, reason } }
 end
 
-local function moveRowSelection(state: PlayerState, delta: number)
-	local ids: { string } = {}
-	if state.tab == "queue" then
-		for i = 1, #queueEntries do
-			table.insert(ids, "q" .. tostring(i))
-		end
-		if #ids == 0 then
-			return
-		end
-		local idx = math.clamp(selectedIndexInList(ids, state.selectedQueue) + delta, 1, #ids)
-		state.selectedQueue = ids[idx]
-	elseif state.tab == "releases" then
-		for _, r in state.releases do
-			table.insert(ids, "r" .. tostring(r.id))
-		end
-		if #ids == 0 then
-			return
-		end
-		local idx = math.clamp(selectedIndexInList(ids, state.selectedRelease) + delta, 1, #ids)
-		state.selectedRelease = ids[idx]
+local function idleView(snap: Snapshot?): WidgetView
+	local queued = if snap then snap.queueLen else 0
+	local queueRow: WidgetCardRow
+	if queued > 0 then
+		queueRow = {
+			id = "queue",
+			label = "Queue",
+			text = plural(queued, "track"),
+			actions = { button("resume", "Resume") },
+		}
 	else
-		for _, t in state.tracks do
-			table.insert(ids, "t" .. tostring(t.id))
-		end
-		if #ids == 0 then
-			return
-		end
-		local idx = math.clamp(selectedIndexInList(ids, state.selectedTrack) + delta, 1, #ids)
-		state.selectedTrack = ids[idx]
+		queueRow = { id = "queue", label = "Queue", text = "Empty", tone = "muted" }
 	end
+	return { text = "Clio", tone = "muted", card = { queueRow, openPlayerRow() } }
 end
 
-local function playSelectedRow(state: PlayerState, extraFlag: string?)
-	if state.tab == "queue" then
-		if not state.selectedQueue then
-			return
-		end
-		local idx = tonumber(string.match(state.selectedQueue, "^q(%d+)$"))
-		if idx then
-			runClio({ "play", "--index", tostring(idx) }, nil)
-		end
-	elseif state.tab == "releases" then
-		if not state.selectedRelease then
-			return
-		end
-		local id = string.match(state.selectedRelease, "^r(%d+)$")
-		if id then
-			local args = { "play", "--release", id }
-			if extraFlag then
-				table.insert(args, extraFlag)
-			end
-			runClio(args, nil)
-		end
-	else
-		if not state.selectedTrack then
-			return
-		end
-		local id = string.match(state.selectedTrack, "^t(%d+)$")
-		if id then
-			local args = { "play", "--track", id }
-			if extraFlag then
-				table.insert(args, extraFlag)
-			end
-			runClio(args, nil)
-		end
-	end
-end
+local function playingView(snap: Snapshot, track: Track): WidgetView
+	local playing = snap.state == "playing"
+	local pos = positionMs(snap)
+	local headline = if track.artist ~= "" then `{track.artist} — {track.title}` else track.title
 
-local function buildHead(state: PlayerState): Node
-	local snap = snapshot
-	local stateLabel = "Stopped"
-	local stateTone = "muted"
-	if snap and snap.state == "playing" then
-		stateLabel = "Playing"
-		stateTone = "accent"
-	elseif snap and snap.state == "paused" then
-		stateLabel = "Paused"
-		stateTone = "pending"
+	local clock = formatDuration(pos)
+	local fraction: number? = nil
+	if track.lengthMs > 0 then
+		clock ..= ` / {formatDuration(track.lengthMs)}`
+		fraction = math.clamp(pos / track.lengthMs, 0, 1)
 	end
-	local meta = `{#state.releases} release(s) · {#state.tracks} track(s)`
-	return ui.node("row", { key = "head", justify = "between", align = "center" }, {
-		ui.node("row", { key = "left", align = "baseline", gap = "md" }, {
-			ui.text({ ui.span("Clio", "title") }),
-			ui.text({ ui.span(meta, "muted") }),
-		}),
-		ui.node("row", { key = "right", align = "center", gap = "sm" }, {
-			ui.badge(stateLabel, stateTone),
-			ui.button("Refresh", {
-				key = "refresh",
-				icon = "repeat",
-				variant = "quiet",
-				size = "md",
-				keys = { "R" },
-				actions = { click = "refresh" },
-			}),
-		}),
+	if track.format ~= "" then
+		clock ..= ` · {string.upper(track.format)}`
+	end
+
+	local place = (snap.cursor or -1) + 1
+	local volumePct = math.floor(snap.volume * 100 + 0.5)
+
+	local rows: { WidgetCardRow } = {
+		{
+			id = "track",
+			label = "Now",
+			text = truncate(track.title, CARD_TEXT_MAX),
+			tone = if playing then "accent" else "muted",
+			actions = { button("prev", "Prev"), button("toggle", if playing then "Pause" else "Play"), button("next", "Next") },
+		},
+	}
+	local from = if track.artist ~= "" and track.album ~= ""
+		then `{track.artist} — {track.album}`
+		else track.artist .. track.album
+	if from ~= "" then
+		table.insert(rows, { id = "from", label = "Album", text = truncate(from, CARD_TEXT_MAX) })
+	end
+	table.insert(rows, { id = "time", label = "Time", text = clock, tone = "muted" })
+	table.insert(rows, {
+		id = "queue",
+		label = "Queue",
+		text = `{place}/{snap.queueLen} · repeat {snap.repeatMode}`,
+		actions = { button("shuffle", "Shuffle"), button("repeat", "Repeat") },
 	})
-end
-
-local function buildStats(): Node
-	local snap = snapshot
-	local nowTitle = "Idle"
-	local nowSub = "Pick a release or track to play"
-	local nowTone: string? = nil
-	local posVal = "0:00 / 0:00"
-	local posSub = "Stopped"
-	local queueVal = "Empty"
-	local queueSub = "Repeat: off"
-	local volVal = "100%"
-	local volSub = "Backend: mpv"
-
-	if snap then
-		local volPct = math.floor((snap.volume or 1) * 100 + 0.5)
-		volVal = `{volPct}%`
-		volSub = `Backend: {snap.backend or "mpv"}`
-		queueSub = `Repeat: {snap["repeat"] or "off"}`
-		if snap.queue_len > 0 then
-			local curIdx = if snap.cursor ~= nil then snap.cursor + 1 else 0
-			queueVal = `{curIdx} / {snap.queue_len}`
-		end
-		if snap.current then
-			nowTitle = snap.current.title
-			nowSub = `{snap.current.artist} · {snap.current.album}`
-			if snap.state == "playing" then
-				nowTone = "accent"
-			end
-			local pos = extrapolatedPosMs()
-			posVal = `{formatDuration(pos)} / {formatDuration(snap.current.length_ms)}`
-			posSub = `{string.upper(snap.current.format)} · {math.floor(playbackFraction() * 100 + 0.5)}%`
-		end
-	end
-
-	local node = ui.stats({
-		{ label = "Now Playing", value = nowTitle, sub = nowSub, tone = nowTone },
-		{ label = "Position", value = ui.span(posVal, "mono"), sub = posSub },
-		{ label = "Queue", value = ui.span(queueVal, "mono"), sub = queueSub },
-		{ label = "Volume", value = ui.span(volVal, "mono"), sub = volSub },
+	table.insert(rows, {
+		id = "volume",
+		label = "Volume",
+		text = `{volumePct}%`,
+		actions = { button("vol_down", "−"), button("vol_up", "+") },
 	})
-	local p: { [string]: any } = node.p or {}
-	p.key = "stats"
-	node.p = p
-	return node
-end
-
-local function buildActiveTable(state: PlayerState): Node
-	local snap = snapshot
-	if state.tab == "queue" then
-		local rows: { TableRow } = {}
-		for i, entry in queueEntries do
-			local dot: string? = nil
-			if snap and snap.cursor == i - 1 then
-				dot = if snap.state == "playing" then "accent" elseif snap.state == "paused" then "pending" else "muted"
-			end
-			table.insert(rows, {
-				id = "q" .. tostring(i),
-				cells = {
-					tostring(i),
-					if dot then { text = entry.title, dot = dot } else entry.title,
-					entry.artist,
-					entry.album,
-					formatDuration(entry.length_ms),
-				},
-			})
-		end
-		local selectedRow = state.selectedQueue
-		if not selectedRow and snap and snap.cursor ~= nil then
-			selectedRow = "q" .. tostring(snap.cursor + 1)
-		end
-		local tbl = ui.table({
-			{ id = "pos", head = "#", align = "end", mono = true, priority = 4 },
-			{ id = "title", head = "Track", grow = 1, priority = 6 },
-			{ id = "artist", head = "Artist", priority = 5 },
-			{ id = "album", head = "Release", priority = 4 },
-			{ id = "len", head = "Length", align = "end", mono = true, priority = 4 },
-		}, rows, {
-			selectable = true,
-			selected = selectedRow,
-			empty = "Queue is empty — switch to Releases or Tracks and press Enter to play.",
-		})
-		local p: { [string]: any } = tbl.p or {}
-		p.key = "queue_table"
-		tbl.p = p
-		return tbl
-	elseif state.tab == "releases" then
-		local playingRel = if snap and snap.current then snap.current.release_id else nil
-		local rows: { TableRow } = {}
-		for _, rel in state.releases do
-			local dot: string? = nil
-			if playingRel == rel.id and snap then
-				dot = if snap.state == "playing" then "accent" elseif snap.state == "paused" then "pending" else "muted"
-			end
-			local year = if rel.year then tostring(rel.year) else "----"
-			table.insert(rows, {
-				id = "r" .. tostring(rel.id),
-				cells = {
-					if dot then { text = rel.title, dot = dot } else rel.title,
-					rel.album_artist,
-					year,
-					{ badge = { text = rel.idiom, tone = if rel.idiom == "score" then "accent" elseif rel.idiom == "classical" then "info" else "neutral" } },
-					tostring(rel.track_count),
-					formatDuration(rel.total_length_ms),
-				},
-			})
-		end
-		local tbl = ui.table({
-			{ id = "title", head = "Release", grow = 1, priority = 6 },
-			{ id = "artist", head = "Artist", priority = 5 },
-			{ id = "year", head = "Year", align = "end", mono = true, priority = 4 },
-			{ id = "idiom", head = "Idiom", priority = 3 },
-			{ id = "tracks", head = "Tracks", align = "end", mono = true, priority = 3 },
-			{ id = "len", head = "Length", align = "end", mono = true, priority = 4 },
-		}, rows, {
-			selectable = true,
-			selected = state.selectedRelease,
-			empty = "No releases match the current filter.",
-		})
-		local p: { [string]: any } = tbl.p or {}
-		p.key = "releases_table"
-		tbl.p = p
-		return tbl
-	else
-		local playingTrack = if snap and snap.current then snap.current.track_id else nil
-		local rows: { TableRow } = {}
-		for _, tr in state.tracks do
-			local dot: string? = nil
-			if playingTrack == tr.id and snap then
-				dot = if snap.state == "playing" then "accent" elseif snap.state == "paused" then "pending" else "muted"
-			end
-			table.insert(rows, {
-				id = "t" .. tostring(tr.id),
-				cells = {
-					formatTrackNum(tr.disc_number, tr.track_number),
-					if dot then { text = tr.title, dot = dot } else tr.title,
-					tr.artist,
-					tr.album,
-					formatDuration(tr.length_ms),
-					string.upper(tr.format),
-				},
-			})
-		end
-		local tbl = ui.table({
-			{ id = "num", head = "#", align = "end", mono = true, priority = 3 },
-			{ id = "title", head = "Title", grow = 1, priority = 6 },
-			{ id = "artist", head = "Artist", priority = 5 },
-			{ id = "album", head = "Release", priority = 4 },
-			{ id = "len", head = "Length", align = "end", mono = true, priority = 4 },
-			{ id = "fmt", head = "Fmt", mono = true, priority = 2 },
-		}, rows, {
-			selectable = true,
-			selected = state.selectedTrack,
-			empty = "No tracks match the current filter.",
-		})
-		local p: { [string]: any } = tbl.p or {}
-		p.key = "tracks_table"
-		tbl.p = p
-		return tbl
-	end
-end
-
-local function buildDock(state: PlayerState): Node
-	local snap = snapshot
-	local isPlaying = snap ~= nil and snap.state == "playing"
-	local repeatMode = if snap then snap["repeat"] else "off"
-	local progLabel = "Stopped · nothing queued"
-	if snap and snap.current then
-		progLabel = `{formatDuration(extrapolatedPosMs())} / {formatDuration(snap.current.length_ms)} · {snap.current.artist} — {snap.current.title}`
-	end
-	local prog = ui.progress(playbackFraction(), progLabel)
-	local progProps: { [string]: any } = prog.p or {}
-	progProps.key = "progress"
-	prog.p = progProps
-
-	local controls = ui.node("row", { key = "controls", justify = "between", align = "center", wrap = true, gap = "sm" }, {
-		ui.node("row", { key = "left", gap = "xs" }, {
-			ui.button("Prev", { key = "prev", icon = "frame-prev", size = "md", keys = { "b" }, actions = { click = "prev" } }),
-			ui.button(if isPlaying then "Pause" else "Play", {
-				key = "toggle",
-				icon = if isPlaying then "pause" else "play",
-				variant = "primary",
-				size = "md",
-				keys = { "space" },
-				actions = { click = "toggle" },
-			}),
-			ui.button("Next", { key = "next", icon = "frame-next", size = "md", keys = { "n" }, actions = { click = "next" } }),
-			ui.button("Stop", { key = "stop", icon = "stop", variant = "quiet", size = "md", actions = { click = "stop" } }),
-		}),
-		ui.node("row", { key = "right", gap = "xs" }, {
-			ui.button("Shuffle", { key = "shuffle", variant = "quiet", size = "md", keys = { "s" }, actions = { click = "shuffle" } }),
-			ui.button(`Repeat: {repeatMode}`, { key = "repeat", icon = "repeat", variant = "quiet", size = "md", keys = { "r" }, actions = { click = "repeat" } }),
-			ui.button("−", { key = "vol_down", variant = "quiet", size = "md", keys = { "-" }, actions = { click = "vol_down" } }),
-			ui.button("+", { key = "vol_up", variant = "quiet", size = "md", keys = { "+" }, actions = { click = "vol_up" } }),
-		}),
+	table.insert(rows, {
+		id = "player",
+		label = "Player",
+		text = if playing then "Playing" else "Paused",
+		actions = { button("stop", "Stop"), button("open_player", "Open player") },
 	})
 
-	local keySpans = if state.searchFocused
-		then { ui.span("enter", "key"), ui.span(" apply filter  ", "muted"), ui.span("esc", "key"), ui.span(" done", "muted") }
-		else {
-			ui.span("tab", "key"), ui.span(" views  ", "muted"),
-			ui.span("/", "key"), ui.span(" filter  ", "muted"),
-			ui.span("j", "key"), ui.span("k", "key"), ui.span(" move  ", "muted"),
-			ui.span("enter", "key"), ui.span(" play  ", "muted"),
-			ui.span("a", "key"), ui.span(" append  ", "muted"),
-			ui.span("space", "key"), ui.span(" pause  ", "muted"),
-			ui.span("b", "key"), ui.span("n", "key"), ui.span(" prev/next", "muted"),
-		}
-	local noteSpan = if state.note == ""
-		then ui.span("Live via clio daemon", "muted")
-		elseif state.noteError then ui.span(state.note, "error")
-		else ui.span(state.note, "muted")
-
-	local legend = ui.node("row", { key = "legend", justify = "between", align = "center" }, {
-		ui.text(keySpans),
-		ui.text({ noteSpan }),
-	})
-
-	return ui.col({ prog, controls, legend })
+	return {
+		text = truncate(headline, BAR_TEXT_MAX),
+		icon = if playing then "play" else "pause",
+		tone = if playing then "accent" else "muted",
+		value = fraction,
+		card = rows,
+	}
 end
 
-local playerBlock: BlockDef<PlayerState> = {
-	mode = "screen",
-	font = "sans",
-
-	init = function(cx: BlockCx, args: { string }, saved: any): PlayerState
-		activeBlocks[cx.pane] = cx
-		local initialQuery = table.concat(args, " ")
-		if initialQuery == "" and type(saved) == "table" and type(saved.query) == "string" then
-			initialQuery = saved.query
+local function currentView(): WidgetView
+	local snap = snapshot
+	if link == "live" then
+		local track = if snap then snap.track else nil
+		if snap ~= nil and track ~= nil and snap.state ~= "stopped" then
+			return playingView(snap, track)
 		end
-		local initialTab = "queue"
-		if type(saved) == "table" and type(saved.tab) == "string" then
-			initialTab = saved.tab
-		elseif initialQuery ~= "" then
-			initialTab = "releases"
-		end
-		local state: PlayerState = {
-			tab = initialTab,
-			query = initialQuery,
-			appliedQuery = initialQuery,
-			searchFocused = false,
-			releases = {},
-			tracks = {},
-			selectedRelease = nil,
-			selectedTrack = nil,
-			selectedQueue = nil,
-			note = "",
-			noteError = false,
-		}
-		refreshQueueSnapshot()
-		fetchLibrary(state, cx)
-		return state
-	end,
+		return idleView(snap)
+	end
+	local why = lastFailure
+	if why ~= nil then
+		return offlineView(why, link == "connecting")
+	end
+	return connectingView()
+end
 
-	title = function(_state: PlayerState): string
-		local snap = snapshot
-		if snap and snap.current then
-			return `Clio · {snap.current.title}`
-		end
-		return "Clio Player"
-	end,
-
-	view = function(state: PlayerState, _cx: BlockCx): BlockView
-		local tabs = ui.node("tabs", {
-			key = "nav",
-			active = state.tab,
-			items = {
-				{ id = "queue", label = { ui.span("Queue "), ui.span(tostring(#queueEntries), "muted") } },
-				{ id = "releases", label = { ui.span("Releases "), ui.span(tostring(#state.releases), "muted") } },
-				{ id = "tracks", label = { ui.span("Tracks "), ui.span(tostring(#state.tracks), "muted") } },
-			},
-		})
-
-		local children: { Node } = { buildHead(state), buildStats(), tabs }
-		if state.tab ~= "queue" then
-			local filterNote = if state.appliedQuery == "" then "All library items" else `Filter: {state.appliedQuery}`
-			local search = ui.node("input", {
-				key = "search",
-				icon = "search",
-				text = state.query,
-				cursor = utf16Len(state.query),
-				placeholder = "Filter library (e.g. composer:bach year:1990s)…",
-				clear = true,
-				keys = { "/" },
-				grow = 1,
-				basis = 0,
-			})
-			table.insert(children, ui.node("row", { key = "toolbar", justify = "between", align = "center", gap = "md" }, {
-				search,
-				ui.text({ ui.span(filterNote, "muted") }),
-			}))
-		end
-		table.insert(children, buildActiveTable(state))
-
-		return {
-			main = ui.col(children),
-			dock = buildDock(state),
-		}
-	end,
-
-	key = function(state: PlayerState, key: Key, cx: BlockCx): boolean?
-		if state.searchFocused then
-			if key.name == "escape" then
-				state.searchFocused = false
-				cx:frame({ { "focus", tern.json.null } })
-				return true
-			elseif key.name == "enter" then
-				state.searchFocused = false
-				cx:frame({ { "focus", tern.json.null } })
-				fetchLibrary(state, cx)
-				return true
-			elseif key.name == "backspace" then
-				state.query = removeLastChar(state.query)
-				return true
-			elseif key.name == "paste" and key.text then
-				state.query ..= (key.text:gsub("[\r\n]+", " "))
-				return true
-			elseif key.text and not key.ctrl and not key.meta and not key.alt then
-				state.query ..= key.text
-				return true
-			end
-			return false
-		end
-
-		if key.name == "tab" then
-			local order = { "queue", "releases", "tracks" }
-			local idx = 1
-			for i, t in order do
-				if t == state.tab then
-					idx = i
-				end
-			end
-			local nextIdx = if key.shift then ((idx - 2) % #order) + 1 else (idx % #order) + 1
-			state.tab = order[nextIdx]
-			return true
-		elseif key.name == "/" and state.tab ~= "queue" then
-			state.searchFocused = true
-			cx:frame({ { "focus", "main.toolbar.search" } })
-			return true
-		elseif key.name == "j" or key.name == "down" then
-			moveRowSelection(state, 1)
-			return true
-		elseif key.name == "k" or key.name == "up" then
-			moveRowSelection(state, -1)
-			return true
-		elseif key.name == "enter" then
-			playSelectedRow(state, nil)
-			return true
-		elseif key.name == "a" and state.tab ~= "queue" then
-			playSelectedRow(state, "--append")
-			state.note = "Appended to queue"
-			state.noteError = false
-			return true
-		elseif key.name == "space" then
-			runClio({ "pause" }, nil)
-			return true
-		elseif key.name == "n" then
-			runClio({ "next" }, nil)
-			return true
-		elseif key.name == "b" then
-			runClio({ "prev" }, nil)
-			return true
-		elseif key.name == "s" then
-			runClio({ "queue", "--shuffle" }, nil)
-			return true
-		elseif key.name == "r" then
-			local cur = if snapshot then snapshot["repeat"] else "off"
-			runClio({ "queue", "--repeat", nextRepeatMode(cur) }, nil)
-			return true
-		elseif key.name == "-" then
-			local cur = if snapshot then snapshot.volume else 1.0
-			runClio({ "volume", tostring(math.max(0, math.floor((cur - 0.05) * 100 + 0.5))) }, nil)
-			return true
-		elseif key.name == "+" or key.name == "=" then
-			local cur = if snapshot then snapshot.volume else 1.0
-			runClio({ "volume", tostring(math.min(100, math.floor((cur + 0.05) * 100 + 0.5))) }, nil)
-			return true
-		elseif key.name == "R" then
-			refreshQueueSnapshot()
-			fetchLibrary(state, cx)
-			return true
-		elseif key.name == "escape" and state.appliedQuery ~= "" then
-			state.query = ""
-			state.appliedQuery = ""
-			fetchLibrary(state, cx)
-			return true
-		end
-		return false
-	end,
-
-	event = function(state: PlayerState, ev: UiEvent, cx: BlockCx)
-		if ev.ev == "select" then
-			if ev.id == "main.nav" and type(ev.item) == "string" then
-				state.tab = ev.item
-				if state.tab == "queue" and state.searchFocused then
-					state.searchFocused = false
-					cx:frame({ { "focus", tern.json.null } })
-				end
-			elseif ev.id == "main.queue_table" and type(ev.item) == "string" then
-				state.selectedQueue = ev.item
-			elseif ev.id == "main.releases_table" and type(ev.item) == "string" then
-				state.selectedRelease = ev.item
-			elseif ev.id == "main.tracks_table" and type(ev.item) == "string" then
-				state.selectedTrack = ev.item
-			end
-		elseif ev.ev == "activate" then
-			if ev.id == "main.queue_table" and type(ev.item) == "string" then
-				state.selectedQueue = ev.item
-				playSelectedRow(state, nil)
-			elseif ev.id == "main.releases_table" and type(ev.item) == "string" then
-				state.selectedRelease = ev.item
-				playSelectedRow(state, nil)
-			elseif ev.id == "main.tracks_table" and type(ev.item) == "string" then
-				state.selectedTrack = ev.item
-				playSelectedRow(state, nil)
-			end
-		elseif ev.ev == "focus" and ev.id == "main.toolbar.search" then
-			state.searchFocused = true
-			cx:frame({ { "focus", "main.toolbar.search" } })
-		elseif ev.ev == "action" then
-			if ev.act == "clear" and ev.id == "main.toolbar.search" then
-				state.query = ""
-				state.appliedQuery = ""
-				state.searchFocused = false
-				cx:frame({ { "focus", tern.json.null } })
-				fetchLibrary(state, cx)
-			elseif ev.act == "toggle" then
-				runClio({ "pause" }, nil)
-			elseif ev.act == "prev" then
-				runClio({ "prev" }, nil)
-			elseif ev.act == "next" then
-				runClio({ "next" }, nil)
-			elseif ev.act == "stop" then
-				runClio({ "stop" }, nil)
-			elseif ev.act == "shuffle" then
-				runClio({ "queue", "--shuffle" }, nil)
-			elseif ev.act == "repeat" then
-				local cur = if snapshot then snapshot["repeat"] else "off"
-				runClio({ "queue", "--repeat", nextRepeatMode(cur) }, nil)
-			elseif ev.act == "vol_down" then
-				local cur = if snapshot then snapshot.volume else 1.0
-				runClio({ "volume", tostring(math.max(0, math.floor((cur - 0.05) * 100 + 0.5))) }, nil)
-			elseif ev.act == "vol_up" then
-				local cur = if snapshot then snapshot.volume else 1.0
-				runClio({ "volume", tostring(math.min(100, math.floor((cur + 0.05) * 100 + 0.5))) }, nil)
-			elseif ev.act == "refresh" then
-				refreshQueueSnapshot()
-				fetchLibrary(state, cx)
-			end
-		end
-	end,
-
-	save = function(state: PlayerState)
-		return {
-			tab = state.tab,
-			query = state.appliedQuery,
-		}
+local styles: { WidgetStyle } = { "bar", "text", "ring" }
+local widget: WidgetSpec = {
+	name = "Clio now playing",
+	description = "Current track, progress and playback controls from Clio",
+	icon = "play",
+	styles = styles,
+	render = function(_pane): WidgetView?
+		return currentView()
 	end,
 }
+tern.chrome.widget(WIDGET_ID, widget)
 
-tern.block.define("player", playerBlock)
+local function nextRepeat(mode: RepeatMode): RepeatMode
+	return if mode == "off" then "all" elseif mode == "all" then "one" else "off"
+end
 
-tern.on("pane_exited", function(ev: PaneExitedEvent, _cx: EffectCx)
-	activeBlocks[ev.pane] = nil
+-- The next multiple of the step above or below the volume, so presses land on round numbers.
+local function steppedVolumePct(volume: number, direction: number): number
+	local pct = math.floor(volume * 100 + 0.5)
+	if direction > 0 then
+		return math.min(100, math.floor(pct / VOLUME_STEP_PCT) * VOLUME_STEP_PCT + VOLUME_STEP_PCT)
+	end
+	return math.max(0, math.ceil(pct / VOLUME_STEP_PCT) * VOLUME_STEP_PCT - VOLUME_STEP_PCT)
+end
+
+-- Runs a card button's `clio` command. The effect `cx` stays valid, so a failure toasts in
+-- the window that clicked, after the process ends.
+local function perform(cx: EffectCx, what: string, args: { string })
+	runClio(args, function(res)
+		if res.status ~= 0 then
+			cx:toast("error", `Could not {what}`, failureText(res))
+		end
+	end)
+end
+
+tern.on("widget_action", function(ev: WidgetActionEvent, cx: EffectCx): boolean
+	if ev.widget ~= WIDGET_ID then
+		return false
+	end
+	local act = ev.act
+	local snap = snapshot
+	if act == "toggle" then
+		perform(cx, "play or pause", { "pause" })
+	elseif act == "prev" then
+		perform(cx, "go to the previous track", { "prev" })
+	elseif act == "next" then
+		perform(cx, "skip to the next track", { "next" })
+	elseif act == "stop" then
+		perform(cx, "stop playback", { "stop" })
+	elseif act == "resume" then
+		perform(cx, "resume playback", { "play" })
+	elseif act == "shuffle" then
+		perform(cx, "shuffle the queue", { "queue", "--shuffle" })
+	elseif act == "repeat" or act == "vol_down" or act == "vol_up" then
+		-- These start from what is playing; the stream may have dropped since the card drew.
+		if snap == nil then
+			cx:toast("error", "Clio is offline", "Try again once it reconnects.")
+		elseif act == "repeat" then
+			perform(cx, "change repeat", { "queue", "--repeat", nextRepeat(snap.repeatMode) })
+		else
+			local pct = steppedVolumePct(snap.volume, if act == "vol_up" then 1 else -1)
+			perform(cx, "change the volume", { "volume", tostring(pct) })
+		end
+	elseif act == "open_player" then
+		-- The host cannot lay out panes; the window half claims this link and opens the surface.
+		cx:open(PLAYER_URL)
+	elseif act == "retry" then
+		reconnectNow()
+	else
+		return false
+	end
+	return true
 end)
 
 tern.on("unload", function(_cx: EffectCx)
 	unloading = true
-	stopTickTimer()
+	stopTick()
 	if reconnectTimer then
 		reconnectTimer:cancel()
 		reconnectTimer = nil
@@ -1037,4 +634,5 @@ tern.on("unload", function(_cx: EffectCx)
 	end
 end)
 
+calibrateClock(9)
 connectEventStream()

@@ -6,8 +6,3 @@ description = "Control Clio playback, browse your music library, and view Now Pl
 icon = "play"
 host = "host.luau"
 window = "window.luau"
-
-[[blocks]]
-id = "player"
-title = "Clio Player"
-icon = "play"

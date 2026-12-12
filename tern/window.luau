@@ -1,8 +1,9 @@
 --!strict
 -- Clio Tern window half.
 -- Registers command palette entries, bindable playback actions, fuzzy `cx:pick`
--- launchers over the local Clio library, and quick openers for the Clio Player
--- block and Review Queue.
+-- launchers over the local Clio library, and quick openers for the `clio player`
+-- and `clio review` surfaces. The `tern-clio:` link route is how the host's widget
+-- card opens them.
 
 type ReleaseRow = {
 	id: number,
@@ -24,6 +25,12 @@ type TrackRow = {
 	length_ms: number,
 	format: string,
 }
+
+-- A TSP surface `clio` draws in a pane of its own, and the name its tab carries.
+type Surface = { command: string, tabName: string }
+
+local PLAYER: Surface = { command = "clio player", tabName = "Clio player" }
+local REVIEW: Surface = { command = "clio review", tabName = "Clio review" }
 
 local function trim(text: string): string
 	return (text:gsub("^%s+", ""):gsub("%s+$", ""))
@@ -241,14 +248,55 @@ tern.command({
 	end,
 })
 
+-- True when a shell reported `command` (alone or with arguments, so `clio player jazz` counts)
+-- as the command line the pane runs.
+local function typedIn(pane: PaneInfo, command: string): boolean
+	local running = pane.running
+	if running == nil then
+		return false
+	end
+	local line = trim(running.line)
+	return line == command or string.sub(line, 1, #command + 1) == command .. " "
+end
+
+-- Focuses the pane already showing `surface`, else opens it in a tab of its own. Panes
+-- started with a launch command report no command line, so the tab this plugin opens
+-- carries a name (it persists across reloads) that finds it again; a surface the user typed
+-- into a shell is found by the command line the shell reported.
+local function openSurface(cx: WindowCx, surface: Surface)
+	for _, tab in cx.session:tabs() do
+		if tab.name == surface.tabName then
+			cx.layout:focus(tab.pane)
+			return
+		end
+	end
+	for _, pane in cx.session:panes() do
+		if typedIn(pane, surface.command) then
+			if pane.parked == true then
+				cx.layout:unpark(pane.pane)
+			else
+				cx.layout:focus(pane.pane)
+			end
+			return
+		end
+	end
+	local pane = cx.layout:new_tab({ command = surface.command })
+	if pane == nil then
+		cx:toast("error", `Could not open {surface.command}`, "Tern could not start a tab for it.")
+		return
+	end
+	local tab = cx.session:tab_of(pane)
+	if tab ~= nil then
+		cx.layout:name_tab(tab, surface.tabName)
+	end
+end
+
 tern.command({
 	id = "open-player",
-	title = "Clio: Open Player Block",
+	title = "Clio: Open Player",
 	icon = "play",
 	run = function(cx: WindowCx)
-		if not cx:new_block("clio.player", {}, "beside") then
-			cx:toast("error", "Could not open Clio Player", "The Clio host plugin is not ready.")
-		end
+		openSurface(cx, PLAYER)
 	end,
 })
 
@@ -257,11 +305,19 @@ tern.command({
 	title = "Clio: Open Review Queue",
 	icon = "inbox",
 	run = function(cx: WindowCx)
-		local pane = cx.session:focused()
-		if pane then
-			cx.layout:split(pane, "right", { command = "clio review" })
-		else
-			cx.layout:new_tab({ command = "clio review" })
-		end
+		openSurface(cx, REVIEW)
 	end,
 })
+
+-- The host's widget card cannot lay out panes, so its buttons ask for these links.
+tern.route.link(function(link: LinkRequest, cx: WindowCx): RouteDecision?
+	local target = string.match(link.url, "^tern%-clio:(%l+)$")
+	if target == "player" then
+		openSurface(cx, PLAYER)
+	elseif target == "review" then
+		openSurface(cx, REVIEW)
+	else
+		return nil
+	end
+	return { handled = true }
+end)
