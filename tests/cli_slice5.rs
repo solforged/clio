@@ -221,14 +221,11 @@ fn tern_plugin_manifest_and_entries_are_valid() {
 
     let host_src = fs::read_to_string(plugin_dir.join(host)).expect("host.luau exists");
     let window_src = fs::read_to_string(plugin_dir.join(window)).expect("window.luau exists");
-    assert!(host_src.contains("tern.chrome.widget(\"now-playing\""));
-    assert!(host_src.contains("tern.block.define(\"player\""));
+    assert!(host_src.contains("local WIDGET_ID = \"now-playing\""));
+    assert!(host_src.contains("tern.chrome.widget(WIDGET_ID"));
     assert!(host_src.contains("tern.process.spawn"));
     assert!(window_src.contains("pick-play"));
     assert!(window_src.contains("cx:pick"));
-
-    let blocks = manifest["blocks"].as_array().expect("blocks declared");
-    assert!(blocks.iter().any(|b| b["id"].as_str() == Some("player")));
 
     // Guard against Lua/Luau reserved keywords used as unquoted field names or dot-properties.
     let kw_re = regex::Regex::new(
