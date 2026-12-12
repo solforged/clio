@@ -8,6 +8,8 @@
 -- the player or the review queue goes through layout, which runs the pane on the session's
 -- host, so those work everywhere.
 
+local txt = require("./lib/text")
+
 type ReleaseRow = {
 	id: number,
 	title: string,
@@ -47,51 +49,6 @@ local LIST_MS = 30000
 local TRACK_PICK_CAP = 1000
 local SEARCH_CAP = 50
 local UPCOMING_TRACKS = 10
-local VOLUME_STEP_PCT = 5
-
-local function trim(text: string): string
-	local trimmed = string.gsub(text, "^%s+", "")
-	trimmed = string.gsub(trimmed, "%s+$", "")
-	return trimmed
-end
-
-local function formatDuration(ms: number): string
-	local total = math.floor(math.max(ms, 0) / 1000)
-	local hours = math.floor(total / 3600)
-	local mins = math.floor((total % 3600) / 60)
-	local secs = total % 60
-	if hours > 0 then
-		return string.format("%d:%02d:%02d", hours, mins, secs)
-	end
-	return string.format("%d:%02d", mins, secs)
-end
-
-local function plural(count: number, noun: string): string
-	return if count == 1 then `{count} {noun}` else `{count} {noun}s`
-end
-
--- The last line a failed `clio` printed, without its `clio: ` prefix.
-local function failureText(res: ProcessResult): string
-	if res.timed_out then
-		return "clio timed out"
-	end
-	local last = ""
-	for line in string.gmatch(res.stderr, "[^\r\n]+") do
-		last = line
-	end
-	last = string.gsub(last, "^clio: ", "")
-	last = trim(last)
-	if last == "" then
-		return `clio exited with status {res.status}`
-	end
-	return last
-end
-
--- What a raised error says, without the `runtime error: ` Tern puts in front of it.
-local function errorText(err: any): string
-	return (string.gsub(tostring(err), "^runtime error: ", ""))
-end
-
 -- Runs `clio`. `done` always runs from a callback with a fresh window `cx`, including when
 -- `clio` cannot start, so callers never see an answer before their own call returns.
 local function clio(args: { string }, timeoutMs: number, done: (run: Run, cx: WindowCx) -> ())
@@ -103,8 +60,8 @@ local function clio(args: { string }, timeoutMs: number, done: (run: Run, cx: Wi
 	local function finished(res: ProcessResult, cx: WindowCx?)
 		if cx ~= nil then
 			local run: Run = if res.status == 0
-				then { ok = true, out = trim(res.stdout), err = "" }
-				else { ok = false, out = "", err = failureText(res) }
+				then { ok = true, out = txt.trim(res.stdout), err = "" }
+				else { ok = false, out = "", err = txt.failure(res) }
 			done(run, cx)
 		end
 	end
@@ -112,7 +69,7 @@ local function clio(args: { string }, timeoutMs: number, done: (run: Run, cx: Wi
 	xpcall(function()
 		tern.process.run(argv, opts, finished)
 	end, function(err: any)
-		startError = errorText(err)
+		startError = txt.errorText(err)
 	end)
 	if startError ~= nil then
 		local failed: Run = { ok = false, out = "", err = `could not start clio: {startError}` }
@@ -185,19 +142,6 @@ local function snapshotOf(out: string): any?
 	return if type(decoded.snapshot) == "table" then decoded.snapshot else decoded
 end
 
-local function nextRepeat(mode: any): string
-	return if mode == "off" then "all" elseif mode == "all" then "one" else "off"
-end
-
--- The next multiple of the step above or below the volume, so presses land on round numbers.
-local function steppedVolumePct(volume: number, direction: number): number
-	local pct = math.floor(volume * 100 + 0.5)
-	if direction > 0 then
-		return math.min(100, math.floor(pct / VOLUME_STEP_PCT) * VOLUME_STEP_PCT + VOLUME_STEP_PCT)
-	end
-	return math.max(0, math.ceil(pct / VOLUME_STEP_PCT) * VOLUME_STEP_PCT - VOLUME_STEP_PCT)
-end
-
 -- Reads the snapshot with `clio <read>`, then runs `clio <next(snapshot)>`; `done` gets the
 -- second run's failure or success. Repeat and volume steps both start from what is playing.
 local function readThen(
@@ -221,7 +165,7 @@ local function readThen(
 end
 
 local function cycleRepeatArgs(snap: any): { string }?
-	return { "queue", "--repeat", nextRepeat(snap["repeat"]), "--json" }
+	return { "queue", "--repeat", txt.nextRepeat(snap["repeat"]), "--json" }
 end
 
 local function steppedVolumeArgs(direction: number): (snap: any) -> { string }?
@@ -229,7 +173,7 @@ local function steppedVolumeArgs(direction: number): (snap: any) -> { string }?
 		if type(snap.volume) ~= "number" then
 			return nil
 		end
-		return { "volume", tostring(steppedVolumePct(snap.volume, direction)), "--json" }
+		return { "volume", tostring(txt.steppedVolumePct(snap.volume, direction)), "--json" }
 	end
 end
 
@@ -292,7 +236,7 @@ local function askQuery(
 		if text == nil or fresh == nil then
 			return
 		end
-		local query = trim(text)
+		local query = txt.trim(text)
 		rememberQuery(query)
 		done(query, fresh)
 	end)
@@ -368,13 +312,13 @@ localCommand("pick-play", "Pick release…", "reel", function(_cx)
 			end
 			items[i] = {
 				label = label,
-				detail = `{rel.idiom} · {plural(rel.track_count, "track")} · {formatDuration(rel.total_length_ms)}`,
+				detail = `{rel.idiom} · {txt.plural(rel.track_count, "track")} · {txt.duration(rel.total_length_ms)}`,
 				release = rel,
 			}
 		end
 		local opts: PickOptions = {
 			items = items,
-			placeholder = `Search {plural(#releases, "release")}`,
+			placeholder = `Search {txt.plural(#releases, "release")}`,
 			icon = "reel",
 			action = "choose",
 		}
@@ -383,7 +327,7 @@ localCommand("pick-play", "Pick release…", "reel", function(_cx)
 				return
 			end
 			local rel = item.release :: ReleaseRow
-			local subject = `{rel.title} · {plural(rel.track_count, "track")}`
+			local subject = `{rel.title} · {txt.plural(rel.track_count, "track")}`
 			chooseMode(picked, subject, function(mode)
 				playPicked("--release", rel.id, rel.title, rel.track_count, mode)
 			end)
@@ -416,13 +360,13 @@ localCommand("pick-track", "Pick track…", "wave", function(cx)
 			for i, tr in tracks do
 				items[i] = {
 					label = `{tr.artist} — {tr.title} · {tr.album}`,
-					detail = `{formatDuration(tr.length_ms)} · {string.upper(tr.format)}`,
+					detail = `{txt.duration(tr.length_ms)} · {string.upper(tr.format)}`,
 					track = tr,
 				}
 			end
 			local placeholder = if #tracks >= TRACK_PICK_CAP
 				then `First {TRACK_PICK_CAP} matches; narrow the query for the rest`
-				else `Search {plural(#tracks, "track")}`
+				else `Search {txt.plural(#tracks, "track")}`
 			local opts: PickOptions = { items = items, placeholder = placeholder, icon = "wave", action = "choose" }
 			fresh:pick(opts):next(function(item: PickItem?, _err: string?, picked: WindowCx?)
 				if item == nil or picked == nil then
@@ -461,7 +405,7 @@ local function typedIn(pane: PaneInfo, command: string): boolean
 	if running == nil then
 		return false
 	end
-	local line = trim(running.line)
+	local line = txt.trim(running.line)
 	return line == command or string.sub(line, 1, #command + 1) == command .. " "
 end
 
@@ -604,7 +548,7 @@ if tern.carly then
 		if kind == "releases" then
 			table.insert(args, "--albums")
 		end
-		local text = trim(query)
+		local text = txt.trim(query)
 		if text ~= "" then
 			table.insert(args, "--")
 			table.insert(args, text)
@@ -628,7 +572,7 @@ if tern.carly then
 						year = row.year,
 						idiom = row.idiom,
 						tracks = row.track_count,
-						length = formatDuration(row.total_length_ms),
+						length = txt.duration(row.total_length_ms),
 					})
 				else
 					table.insert(brief, {
@@ -638,7 +582,7 @@ if tern.carly then
 						artist = row.artist,
 						album = row.album,
 						year = row.year,
-						length = formatDuration(row.length_ms),
+						length = txt.duration(row.length_ms),
 						format = row.format,
 					})
 				end
@@ -685,7 +629,7 @@ if tern.carly then
 		if not clioHere(cx, call) then
 			return
 		end
-		local text = if type(query) == "string" then trim(query) else ""
+		local text = if type(query) == "string" then txt.trim(query) else ""
 		if text == "" or (mode ~= "now" and mode ~= "next" and mode ~= "append" and mode ~= "shuffle") then
 			call:fail('Pass a nonempty query and mode "now", "next", "append" or "shuffle".')
 			return

@@ -5,8 +5,10 @@
 -- widget from it. Nothing runs while Clio is idle; a timer ticks once a second only while a
 -- track plays. The full player is `clio player`, a TSP surface that window.luau opens.
 
+local txt = require("./lib/text")
+
 type PlayState = "playing" | "paused" | "stopped"
-type RepeatMode = "off" | "all" | "one"
+type RepeatMode = txt.RepeatMode
 
 -- The event stream: `connecting` until its first event, `live` while it speaks, `offline`
 -- while a reconnect waits out its backoff. `lastFailure` says why the last stream ended.
@@ -41,7 +43,6 @@ local WIDGET_ID = "now-playing"
 local PLAYER_URL = "tern-clio:player"
 local INITIAL_BACKOFF_MS = 1000
 local MAX_BACKOFF_MS = 10000
-local VOLUME_STEP_PCT = 5
 local BAR_TEXT_MAX = 48
 -- A card row holds 200 characters; stay well inside it.
 local CARD_TEXT_MAX = 180
@@ -62,57 +63,6 @@ local refresh: Refresh = "idle"
 -- authority on order, so the refresh's snapshot is dropped.
 local stateSerial = 0
 local unloading = false
-
-local function formatDuration(ms: number): string
-	local total = math.floor(math.max(ms, 0) / 1000)
-	local hours = math.floor(total / 3600)
-	local mins = math.floor((total % 3600) / 60)
-	local secs = total % 60
-	if hours > 0 then
-		return string.format("%d:%02d:%02d", hours, mins, secs)
-	end
-	return string.format("%d:%02d", mins, secs)
-end
-
-local function plural(count: number, noun: string): string
-	return if count == 1 then `{count} {noun}` else `{count} {noun}s`
-end
-
--- Cuts to `maxChars` characters, ellipsis included, never inside a UTF-8 sequence.
-local function truncate(text: string, maxChars: number): string
-	local count, bad = utf8.len(text)
-	if count == nil then
-		-- Process output can be anything: keep what decodes.
-		text = string.sub(text, 1, (bad :: number) - 1)
-		count = utf8.len(text)
-	end
-	if (count :: number) <= maxChars then
-		return text
-	end
-	local firstCut = utf8.offset(text, maxChars) :: number
-	return (string.gsub(string.sub(text, 1, firstCut - 1), "%s+$", "")) .. "…"
-end
-
--- The last line of what `clio` printed to stderr, without its `clio: ` prefix; "" when none.
-local function lastLine(text: string): string
-	local last = ""
-	for line in string.gmatch(text, "[^\r\n]+") do
-		last = line
-	end
-	last = string.gsub(last, "^clio: ", "")
-	return last
-end
-
-local function failureText(res: ProcessResult): string
-	if res.timed_out then
-		return "clio timed out"
-	end
-	local line = lastLine(res.stderr)
-	if line == "" then
-		return `clio exited with status {res.status}`
-	end
-	return truncate(line, CARD_TEXT_MAX)
-end
 
 -- The wall clock, in unix milliseconds. Luau's `os.time` ticks in whole seconds, so the
 -- offset between it and the monotonic `tern.now` is bracketed instead: a reading of `s`
@@ -202,11 +152,6 @@ local function parseSnapshot(raw: any): Snapshot?
 	}
 end
 
--- What a raised error says, without the `runtime error: ` Tern puts in front of it.
-local function errorText(err: any): string
-	return (string.gsub(tostring(err), "^runtime error: ", ""))
-end
-
 -- Runs `clio` and hands `done` the result; one that cannot start (no `clio` on the PATH) is
 -- reported to `done` as a failed run, so callers' bookkeeping always completes.
 local function runClio(args: { string }, done: (res: ProcessResult) -> ())
@@ -219,7 +164,7 @@ local function runClio(args: { string }, done: (res: ProcessResult) -> ())
 	xpcall(function()
 		tern.process.run(argv, opts, done)
 	end, function(err: any)
-		startError = errorText(err)
+		startError = txt.errorText(err)
 	end)
 	if startError ~= nil then
 		tern.log.warn("could not run clio:", startError)
@@ -277,7 +222,7 @@ local function requestRefresh()
 		local again = finishRefresh()
 		if link == "live" and stateSerial == issuedAt then
 			if res.status ~= 0 then
-				tern.log.warn("clio status --json failed:", failureText(res))
+				tern.log.warn("clio status --json failed:", txt.failure(res))
 			else
 				local ok, decoded = pcall(tern.json.decode, res.stdout)
 				local snap = if ok then parseSnapshot(decoded) else nil
@@ -339,7 +284,7 @@ local function onEventLine(line: string)
 	end
 	local ok, ev = pcall(tern.json.decode, line)
 	if not ok or type(ev) ~= "table" then
-		tern.log.warn("clio events: unreadable line:", truncate(line, 120))
+		tern.log.warn("clio events: unreadable line:", txt.truncate(line, 120))
 		return
 	end
 	if ev.event == "state" then
@@ -374,7 +319,7 @@ connectEventStream = function()
 			if line == "" then
 				return
 			end
-			lastStderr = lastLine(line)
+			lastStderr = txt.lastLine(line)
 			if line == warnedStderr then
 				tern.log.debug("clio events:", line)
 			else
@@ -388,7 +333,7 @@ connectEventStream = function()
 				return
 			end
 			if lastStderr ~= "" then
-				goOffline(truncate(lastStderr, CARD_TEXT_MAX))
+				goOffline(txt.truncate(lastStderr, CARD_TEXT_MAX))
 			elseif res.status == 0 then
 				goOffline("The Clio daemon closed the connection.")
 			else
@@ -400,7 +345,7 @@ connectEventStream = function()
 	if ok then
 		eventChild = childOrErr
 	else
-		goOffline(`could not start clio: {errorText(childOrErr)}`)
+		goOffline(`could not start clio: {txt.errorText(childOrErr)}`)
 	end
 end
 
@@ -460,7 +405,7 @@ local function idleView(snap: Snapshot?): WidgetView
 		queueRow = {
 			id = "queue",
 			label = "Queue",
-			text = plural(queued, "track"),
+			text = txt.plural(queued, "track"),
 			actions = { button("resume", "Resume") },
 		}
 	else
@@ -474,10 +419,10 @@ local function playingView(snap: Snapshot, track: Track): WidgetView
 	local pos = positionMs(snap)
 	local headline = if track.artist ~= "" then `{track.artist} — {track.title}` else track.title
 
-	local clock = formatDuration(pos)
+	local clock = txt.duration(pos)
 	local fraction: number? = nil
 	if track.lengthMs > 0 then
-		clock ..= ` / {formatDuration(track.lengthMs)}`
+		clock ..= ` / {txt.duration(track.lengthMs)}`
 		fraction = math.clamp(pos / track.lengthMs, 0, 1)
 	end
 	if track.format ~= "" then
@@ -491,7 +436,7 @@ local function playingView(snap: Snapshot, track: Track): WidgetView
 		{
 			id = "track",
 			label = "Now",
-			text = truncate(track.title, CARD_TEXT_MAX),
+			text = txt.truncate(track.title, CARD_TEXT_MAX),
 			tone = if playing then "accent" else "muted",
 			actions = { button("prev", "Prev"), button("toggle", if playing then "Pause" else "Play"), button("next", "Next") },
 		},
@@ -500,7 +445,7 @@ local function playingView(snap: Snapshot, track: Track): WidgetView
 		then `{track.artist} — {track.album}`
 		else track.artist .. track.album
 	if from ~= "" then
-		table.insert(rows, { id = "from", label = "Album", text = truncate(from, CARD_TEXT_MAX) })
+		table.insert(rows, { id = "from", label = "Album", text = txt.truncate(from, CARD_TEXT_MAX) })
 	end
 	table.insert(rows, { id = "time", label = "Time", text = clock, tone = "muted" })
 	table.insert(rows, {
@@ -523,7 +468,7 @@ local function playingView(snap: Snapshot, track: Track): WidgetView
 	})
 
 	return {
-		text = truncate(headline, BAR_TEXT_MAX),
+		text = txt.truncate(headline, BAR_TEXT_MAX),
 		icon = if playing then "play" else "pause",
 		tone = if playing then "accent" else "muted",
 		value = fraction,
@@ -559,25 +504,12 @@ local widget: WidgetSpec = {
 }
 tern.chrome.widget(WIDGET_ID, widget)
 
-local function nextRepeat(mode: RepeatMode): RepeatMode
-	return if mode == "off" then "all" elseif mode == "all" then "one" else "off"
-end
-
--- The next multiple of the step above or below the volume, so presses land on round numbers.
-local function steppedVolumePct(volume: number, direction: number): number
-	local pct = math.floor(volume * 100 + 0.5)
-	if direction > 0 then
-		return math.min(100, math.floor(pct / VOLUME_STEP_PCT) * VOLUME_STEP_PCT + VOLUME_STEP_PCT)
-	end
-	return math.max(0, math.ceil(pct / VOLUME_STEP_PCT) * VOLUME_STEP_PCT - VOLUME_STEP_PCT)
-end
-
 -- Runs a card button's `clio` command. The effect `cx` stays valid, so a failure toasts in
 -- the window that clicked, after the process ends.
 local function perform(cx: EffectCx, what: string, args: { string })
 	runClio(args, function(res)
 		if res.status ~= 0 then
-			cx:toast("error", `Could not {what}`, failureText(res))
+			cx:toast("error", `Could not {what}`, txt.truncate(txt.failure(res), CARD_TEXT_MAX))
 		end
 	end)
 end
@@ -605,9 +537,9 @@ tern.on("widget_action", function(ev: WidgetActionEvent, cx: EffectCx): boolean
 		if snap == nil then
 			cx:toast("error", "Clio is offline", "Try again once it reconnects.")
 		elseif act == "repeat" then
-			perform(cx, "change repeat", { "queue", "--repeat", nextRepeat(snap.repeatMode) })
+			perform(cx, "change repeat", { "queue", "--repeat", txt.nextRepeat(snap.repeatMode) })
 		else
-			local pct = steppedVolumePct(snap.volume, if act == "vol_up" then 1 else -1)
+			local pct = txt.steppedVolumePct(snap.volume, if act == "vol_up" then 1 else -1)
 			perform(cx, "change the volume", { "volume", tostring(pct) })
 		end
 	elseif act == "open_player" then
