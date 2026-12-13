@@ -509,15 +509,9 @@ fn credit_tags(
     multiple: ItemKey,
     people: &mut Vec<String>,
 ) -> Option<String> {
-    let written: Vec<&str> = tag
-        .get_strings(single)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    *people = tag
-        .get_strings(multiple)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    let written = distinct_values(tag.get_strings(single));
+    *people = distinct_values(tag.get_strings(multiple))
+        .into_iter()
         .map(str::to_owned)
         .collect();
     if people.is_empty() && written.len() > 1 {
@@ -528,6 +522,19 @@ fn credit_tags(
     } else {
         Some(written.join("; "))
     }
+}
+
+/// Trimmed, non-empty values in first-seen order, each once. A file tagged by several tools holds
+/// one name under several keys (`ALBUMARTIST` and `ALBUM ARTIST`), which lofty reads as repeated
+/// values of one key.
+fn distinct_values<'a>(values: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut out: Vec<&str> = Vec::new();
+    for value in values.map(str::trim) {
+        if !value.is_empty() && !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    out
 }
 
 fn split_mbids(values: Vec<String>) -> Vec<String> {
@@ -1303,6 +1310,31 @@ pub(crate) mod tests {
                 && c.name == "Glenn Gould"
                 && c.instrument.as_deref() == Some("piano")
         }));
+    }
+
+    #[test]
+    fn a_name_under_several_artist_keys_reads_once() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("01 Passacaglia.flac");
+        write_minimal_flac(&file);
+
+        let mut comments = lofty::ogg::tag::VorbisComments::default();
+        for (key, value) in [
+            ("ALBUMARTIST", "Anton Webern"),
+            ("ALBUM ARTIST", "Anton Webern"),
+            ("ALBUMARTIST", "Pierre Boulez"),
+        ] {
+            comments.push(key.to_string(), value.to_string());
+        }
+        comments
+            .save_to_path(&file, WriteOptions::default())
+            .unwrap();
+
+        let raw = read_tags(&file).unwrap();
+        assert_eq!(
+            raw.album_artist.as_deref(),
+            Some("Anton Webern; Pierre Boulez")
+        );
     }
 
     #[test]
