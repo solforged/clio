@@ -1,8 +1,9 @@
+pub use clio_model as model;
+
 pub mod config;
 pub mod daemon;
 pub mod import;
 pub mod matcher;
-pub mod model;
 pub mod ops;
 pub mod paths;
 pub mod player;

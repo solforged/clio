@@ -263,6 +263,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "clap",
+ "clio-model",
  "crc32fast",
  "directories",
  "flate2",
@@ -284,6 +285,14 @@ dependencies = [
  "toml",
  "unicode-normalization",
  "ureq",
+]
+
+[[package]]
+name = "clio-model"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "unicode-normalization",
 ]
 
 [[package]]
