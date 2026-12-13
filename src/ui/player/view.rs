@@ -583,7 +583,12 @@ impl PlayerApp {
         } else {
             table
                 .col(title)
-                .col(Column::new("artist", "Artist").priority(5.0).sortable(true))
+                .col(
+                    Column::new("artist", "Artist")
+                        .grow(0.5)
+                        .priority(5.0)
+                        .sortable(true),
+                )
                 .col(year(4.0))
                 .col(Column::new("idiom", "Idiom").priority(2.0))
                 .col(
@@ -673,8 +678,18 @@ impl PlayerApp {
                         .priority(3.0),
                 )
                 .col(title)
-                .col(Column::new("artist", "Artist").priority(5.0).sortable(true))
-                .col(Column::new("album", "Release").priority(4.0).sortable(true))
+                .col(
+                    Column::new("artist", "Artist")
+                        .grow(0.5)
+                        .priority(5.0)
+                        .sortable(true),
+                )
+                .col(
+                    Column::new("album", "Release")
+                        .grow(0.5)
+                        .priority(4.0)
+                        .sortable(true),
+                )
                 .col(length(4.0))
                 .col(Column::new("fmt", "Format").mono(true).priority(2.0))
         };
@@ -746,8 +761,8 @@ impl PlayerApp {
                         .priority(4.0),
                 )
                 .col(title)
-                .col(Column::new("artist", "Artist").priority(5.0))
-                .col(Column::new("album", "Release").priority(4.0))
+                .col(Column::new("artist", "Artist").grow(0.5).priority(5.0))
+                .col(Column::new("album", "Release").grow(0.5).priority(4.0))
                 .col(length(4.0))
         };
         table = table

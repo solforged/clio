@@ -901,7 +901,7 @@ impl App {
                     .mono(true)
                     .priority(5.0),
             )
-            .col(Column::new("artist", "Artist").priority(4.0))
+            .col(Column::new("artist", "Artist").grow(0.5).priority(4.0))
             .on_select(|id| ReviewMsg::Choose(Choice::from_row_id(id)))
             .on_activate(|id| ReviewMsg::Activate(Choice::from_row_id(id)));
 
@@ -1345,7 +1345,7 @@ impl App {
                     .priority(3.0),
             )
             .col(Column::new("title", "Title").grow(1.0).priority(9.0))
-            .col(Column::new("artist", "Artist").priority(6.0))
+            .col(Column::new("artist", "Artist").grow(0.5).priority(6.0))
             .col(
                 Column::new("len", "Length")
                     .align(TextAlign::End)

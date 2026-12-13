@@ -270,8 +270,8 @@ pub fn build_tracks_view(rows: &[TrackRow]) -> View {
                 .priority(3.0),
         )
         .col(Column::new("title", "Title").grow(1.0).priority(6.0))
-        .col(Column::new("artist", "Artist").priority(5.0))
-        .col(Column::new("album", "Album").priority(4.0))
+        .col(Column::new("artist", "Artist").grow(0.5).priority(5.0))
+        .col(Column::new("album", "Album").grow(0.5).priority(4.0))
         .col(
             Column::new("year", "Year")
                 .align(TextAlign::End)
@@ -334,7 +334,7 @@ pub fn build_releases_view(rows: &[ReleaseRow]) -> View {
     let mut table = ui::table()
         .key("releases")
         .col(Column::new("album", "Release").grow(1.0).priority(6.0))
-        .col(Column::new("artist", "Artist").priority(5.0))
+        .col(Column::new("artist", "Artist").grow(0.5).priority(5.0))
         .col(
             Column::new("year", "Year")
                 .align(TextAlign::End)
