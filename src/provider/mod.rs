@@ -3,7 +3,7 @@ pub mod coverart;
 pub mod fingerprint;
 pub mod musicbrainz;
 
-use crate::model::{Credit, Idiom, ProvenanceSource};
+use crate::model::{Credit, Idiom, ProvenanceSource, normalize_iso_date};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -82,13 +82,33 @@ pub struct CatalogRelease {
     pub album_artists: Vec<String>,
     pub mb_album_artist_ids: Vec<String>,
     pub year: Option<i32>,
+    #[serde(default)]
+    pub release_date: Option<String>,
     pub original_year: Option<i32>,
+    #[serde(default)]
+    pub original_release_date: Option<String>,
     pub label: Option<String>,
     pub catalog_number: Option<String>,
     pub country: Option<String>,
     pub idiom_hint: Option<Idiom>,
     pub tracks: Vec<CatalogTrack>,
     pub source: ProvenanceSource,
+}
+
+impl CatalogRelease {
+    pub fn effective_release_date(&self) -> Option<String> {
+        self.release_date
+            .as_deref()
+            .and_then(normalize_iso_date)
+            .or_else(|| self.year.map(|y| format!("{y:04}")))
+    }
+
+    pub fn effective_original_release_date(&self) -> Option<String> {
+        self.original_release_date
+            .as_deref()
+            .and_then(normalize_iso_date)
+            .or_else(|| self.original_year.map(|y| format!("{y:04}")))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

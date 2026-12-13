@@ -13,8 +13,9 @@ use lofty::probe::Probe;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::UNIX_EPOCH;
 use thiserror::Error;
 
@@ -136,12 +137,204 @@ pub struct OrganizePlan {
     pub unchanged: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HookEvent {
+    PostImport,
+    PostOrganize,
+    PostRetag,
+}
+
+impl HookEvent {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PostImport => "post_import",
+            Self::PostOrganize => "post_organize",
+            Self::PostRetag => "post_retag",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HookPayload {
+    pub hook: String,
+    pub library_root: String,
+    pub changed_count: usize,
+    pub batch_id: Option<i64>,
+    pub batch_ids: Vec<i64>,
+    pub paths: Vec<String>,
+}
+
+impl HookPayload {
+    pub fn new(
+        event: HookEvent,
+        root: &Path,
+        changed_count: usize,
+        batch_ids: Vec<i64>,
+        paths: Vec<String>,
+    ) -> Self {
+        let batch_id = batch_ids.last().copied();
+        Self {
+            hook: event.as_str().to_string(),
+            library_root: root.display().to_string(),
+            changed_count,
+            batch_id,
+            batch_ids,
+            paths,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HookWarning {
+    pub hook: String,
+    pub command: Vec<String>,
+    pub message: String,
+}
+
+/// Runs a configured lifecycle hook (`post_import`, `post_organize`, `post_retag`) after a
+/// committed non-dry-run mutation.
+///
+/// Context is passed via both environment variables (`CLIO_HOOK`, `CLIO_LIBRARY_ROOT`,
+/// `CLIO_BATCH_ID`, `CLIO_CHANGED_COUNT`) and a JSON [`HookPayload`] written to stdin.
+/// Placeholder tokens (`{hook}`, `{root}`, `{count}`, `{batch_id}`) in command arguments are
+/// interpolated directly without a shell. Stdout and stderr are captured so hooks never corrupt
+/// CLI `--json` output; failures return a [`HookWarning`] rather than rolling back disk state.
+pub fn run_hook(config: &Config, event: HookEvent, payload: &HookPayload) -> Option<HookWarning> {
+    let raw_cmd = config.hooks.get(event.as_str())?;
+    let hook_name = event.as_str().to_string();
+    let Some((program, raw_args)) = raw_cmd.split_first() else {
+        return Some(HookWarning {
+            hook: hook_name,
+            command: raw_cmd.clone(),
+            message: "hook command is empty".to_string(),
+        });
+    };
+    if program.trim().is_empty() {
+        return Some(HookWarning {
+            hook: hook_name,
+            command: raw_cmd.clone(),
+            message: "hook program name is empty".to_string(),
+        });
+    }
+
+    let expanded_args: Vec<String> = raw_args
+        .iter()
+        .map(|arg| expand_hook_arg(arg, payload))
+        .collect();
+    let mut expanded_cmd = Vec::with_capacity(1 + expanded_args.len());
+    expanded_cmd.push(program.clone());
+    expanded_cmd.extend(expanded_args.iter().cloned());
+
+    let json_bytes = match serde_json::to_vec(payload) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return Some(HookWarning {
+                hook: hook_name,
+                command: expanded_cmd,
+                message: format!("failed to serialize hook payload: {err}"),
+            });
+        }
+    };
+
+    let mut cmd = Command::new(program);
+    cmd.args(&expanded_args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("CLIO_HOOK", &payload.hook)
+        .env("CLIO_LIBRARY_ROOT", &payload.library_root)
+        .env("CLIO_CHANGED_COUNT", payload.changed_count.to_string());
+    match payload.batch_id {
+        Some(id) => {
+            cmd.env("CLIO_BATCH_ID", id.to_string());
+        }
+        None => {
+            cmd.env_remove("CLIO_BATCH_ID");
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return Some(HookWarning {
+                hook: hook_name,
+                command: expanded_cmd,
+                message: format!("failed to spawn `{program}`: {err}"),
+            });
+        }
+    };
+
+    let stdin = child.stdin.take();
+    let (stdin_err, wait_res) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || -> Option<io::Error> {
+            let mut stdin = stdin?;
+            if let Err(err) = stdin
+                .write_all(&json_bytes)
+                .and_then(|()| stdin.write_all(b"\n"))
+                && err.kind() != io::ErrorKind::BrokenPipe
+            {
+                return Some(err);
+            }
+            None
+        });
+        let wait_res = child.wait_with_output();
+        let stdin_err = writer.join().ok().flatten();
+        (stdin_err, wait_res)
+    });
+
+    match wait_res {
+        Ok(output) if output.status.success() => stdin_err.map(|err| HookWarning {
+            hook: hook_name,
+            command: expanded_cmd,
+            message: format!("failed writing hook stdin: {err}"),
+        }),
+        Ok(output) => {
+            let status_desc = match output.status.code() {
+                Some(code) => format!("exited with status {code}"),
+                None => "terminated by signal".to_string(),
+            };
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let snippet = stderr.trim();
+            let message = if snippet.is_empty() {
+                status_desc
+            } else {
+                let first_line = snippet.lines().next().unwrap_or(snippet).trim();
+                format!("{status_desc}: {first_line}")
+            };
+            Some(HookWarning {
+                hook: hook_name,
+                command: expanded_cmd,
+                message,
+            })
+        }
+        Err(err) => Some(HookWarning {
+            hook: hook_name,
+            command: expanded_cmd,
+            message: format!("failed waiting for `{program}`: {err}"),
+        }),
+    }
+}
+
+fn expand_hook_arg(arg: &str, payload: &HookPayload) -> String {
+    let batch = payload
+        .batch_id
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    arg.replace("{hook}", &payload.hook)
+        .replace("{root}", &payload.library_root)
+        .replace("{count}", &payload.changed_count.to_string())
+        .replace("{batch_id}", &batch)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct OrganizeResult {
     pub batch_id: Option<i64>,
     pub moved_tracks: usize,
     pub moved_covers: usize,
     pub unchanged: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_warnings: Vec<HookWarning>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -164,6 +357,8 @@ pub struct RetagResult {
     pub batch_id: Option<i64>,
     pub updated_tracks: usize,
     pub unchanged: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_warnings: Vec<HookWarning>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +552,7 @@ pub fn plan_organize(
 
 pub fn apply_organize(
     store: &mut Store,
+    config: &Config,
     root: &Path,
     plan: &OrganizePlan,
 ) -> Result<OrganizeResult, OpsError> {
@@ -369,6 +565,7 @@ pub fn apply_organize(
             moved_tracks: 0,
             moved_covers: 0,
             unchanged: plan.unchanged,
+            hook_warnings: Vec::new(),
         });
     }
 
@@ -463,11 +660,30 @@ pub fn apply_organize(
     );
     let batch_id = store.record_undo_batch("organize", &summary, &serialized, now)?;
 
+    let changed_count = plan.moves.len() + plan.cover_moves.len();
+    let changed_paths: Vec<String> = plan
+        .moves
+        .iter()
+        .map(|m| m.to_rel.clone())
+        .chain(plan.cover_moves.iter().map(|c| c.to_rel.clone()))
+        .collect();
+    let payload = HookPayload::new(
+        HookEvent::PostOrganize,
+        root,
+        changed_count,
+        vec![batch_id],
+        changed_paths,
+    );
+    let hook_warnings = run_hook(config, HookEvent::PostOrganize, &payload)
+        .into_iter()
+        .collect();
+
     Ok(OrganizeResult {
         batch_id: Some(batch_id),
         moved_tracks: plan.moves.len(),
         moved_covers: plan.cover_moves.len(),
         unchanged: plan.unchanged,
+        hook_warnings,
     })
 }
 
@@ -518,6 +734,7 @@ pub fn plan_retag(
 
 pub fn apply_retag(
     store: &mut Store,
+    config: &Config,
     root: &Path,
     plan: &RetagPlan,
 ) -> Result<RetagResult, OpsError> {
@@ -526,6 +743,7 @@ pub fn apply_retag(
             batch_id: None,
             updated_tracks: 0,
             unchanged: plan.unchanged,
+            hook_warnings: Vec::new(),
         });
     }
 
@@ -557,10 +775,23 @@ pub fn apply_retag(
     let summary = format!("retag {} track(s)", plan.edits.len());
     let batch_id = store.record_undo_batch("retag", &summary, &serialized, now)?;
 
+    let changed_paths: Vec<String> = plan.edits.iter().map(|e| e.rel_path.clone()).collect();
+    let payload = HookPayload::new(
+        HookEvent::PostRetag,
+        root,
+        plan.edits.len(),
+        vec![batch_id],
+        changed_paths,
+    );
+    let hook_warnings = run_hook(config, HookEvent::PostRetag, &payload)
+        .into_iter()
+        .collect();
+
     Ok(RetagResult {
         batch_id: Some(batch_id),
         updated_tracks: plan.edits.len(),
         unchanged: plan.unchanged,
+        hook_warnings,
     })
 }
 
@@ -995,7 +1226,7 @@ mod tests {
         );
         assert_eq!(org_plan.cover_moves.len(), 1);
 
-        let org_res = apply_organize(&mut store, root, &org_plan).unwrap();
+        let org_res = apply_organize(&mut store, &config, root, &org_plan).unwrap();
         assert_eq!(org_res.moved_tracks, 1);
         assert_eq!(org_res.moved_covers, 1);
         assert!(
@@ -1020,7 +1251,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(retag_plan.edits.len(), 1);
-        apply_retag(&mut store, root, &retag_plan).unwrap();
+        apply_retag(&mut store, &config, root, &retag_plan).unwrap();
 
         assert_eq!(
             store
@@ -1059,6 +1290,152 @@ mod tests {
                 )
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hooks_fire_on_apply_skip_noop_and_warn_without_rolling_back() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("library");
+        let incoming = root.join("unsorted/01 Terratus.flac");
+        make_flac(
+            &incoming,
+            "Terratus",
+            "Justin E. Bell",
+            "Tyranny",
+            "2016",
+            1,
+        );
+
+        let org_log = dir.path().join("post_organize.log");
+        let retag_log = dir.path().join("post_retag.log");
+        let capture_script = r#"
+            out="$1"
+            arg_count="$2"
+            body="$(cat)"
+            printf 'hook=%s\nroot=%s\nbatch=%s\ncount=%s\narg=%s\njson=%s\n' \
+                "$CLIO_HOOK" "$CLIO_LIBRARY_ROOT" "$CLIO_BATCH_ID" "$CLIO_CHANGED_COUNT" "$arg_count" "$body" \
+                >> "$out"
+            echo "noisy stdout must not leak"
+        "#;
+
+        let mut store = Store::open_in_memory().unwrap();
+        let mut config = Config::default();
+        config.library.root = root.clone();
+        config.library.preset = PathPreset::NasDepth5;
+        config.library.asciify_paths = true;
+        config.hooks.insert(
+            "post_organize".to_string(),
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                capture_script.to_string(),
+                "sh".to_string(),
+                org_log.display().to_string(),
+                "{count}".to_string(),
+            ],
+        );
+        config.hooks.insert(
+            "post_retag".to_string(),
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                capture_script.to_string(),
+                "sh".to_string(),
+                retag_log.display().to_string(),
+                "{count}".to_string(),
+            ],
+        );
+
+        scan_library(&mut store, &root, &ScanOptions::default()).unwrap();
+
+        // Planning (dry-run) must never execute hooks.
+        let org_plan = plan_organize(&store, &config, &root, &Query::parse("").unwrap()).unwrap();
+        assert_eq!(org_plan.moves.len(), 1);
+        assert!(!org_log.exists());
+
+        // Applying organize executes post_organize with env vars, expanded args, and JSON stdin.
+        let org_res = apply_organize(&mut store, &config, &root, &org_plan).unwrap();
+        assert!(org_res.hook_warnings.is_empty());
+        let org_out = fs::read_to_string(&org_log).unwrap();
+        assert!(org_out.contains("hook=post_organize\n"));
+        assert!(org_out.contains(&format!("root={}\n", root.display())));
+        assert!(org_out.contains(&format!("batch={}\n", org_res.batch_id.unwrap())));
+        assert!(org_out.contains("count=1\n"));
+        assert!(org_out.contains("arg=1\n"));
+        let json_line = org_out
+            .lines()
+            .find_map(|l| l.strip_prefix("json="))
+            .unwrap();
+        let payload: serde_json::Value = serde_json::from_str(json_line).unwrap();
+        assert_eq!(payload["hook"], "post_organize");
+        assert_eq!(payload["changed_count"], 1);
+        assert_eq!(payload["batch_id"], org_res.batch_id.unwrap());
+        assert_eq!(payload["paths"].as_array().unwrap().len(), 1);
+
+        // No-op organize (0 moves) must NOT fire post_organize again.
+        fs::remove_file(&org_log).unwrap();
+        let noop_plan = plan_organize(&store, &config, &root, &Query::parse("").unwrap()).unwrap();
+        assert!(noop_plan.moves.is_empty());
+        let noop_res = apply_organize(&mut store, &config, &root, &noop_plan).unwrap();
+        assert!(noop_res.hook_warnings.is_empty());
+        assert!(!org_log.exists());
+
+        // Applying retag executes post_retag.
+        let patch = TagPatch {
+            genre: FieldEdit::Set("Score".to_string()),
+            ..Default::default()
+        };
+        let retag_plan = plan_retag(
+            &store,
+            &config,
+            &root,
+            &Query::parse("terratus").unwrap(),
+            &patch,
+        )
+        .unwrap();
+        assert!(!retag_log.exists());
+        let retag_res = apply_retag(&mut store, &config, &root, &retag_plan).unwrap();
+        assert!(retag_res.hook_warnings.is_empty());
+        let retag_out = fs::read_to_string(&retag_log).unwrap();
+        assert!(retag_out.contains("hook=post_retag\n"));
+        assert!(retag_out.contains("count=1\n"));
+
+        // Failing hook returns a clear warning without rolling back the committed retag.
+        config.hooks.insert(
+            "post_retag".to_string(),
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "echo hook-boom >&2; exit 42".to_string(),
+            ],
+        );
+        let patch2 = TagPatch {
+            year: FieldEdit::Set(2017),
+            ..Default::default()
+        };
+        let retag_plan2 = plan_retag(
+            &store,
+            &config,
+            &root,
+            &Query::parse("terratus").unwrap(),
+            &patch2,
+        )
+        .unwrap();
+        let retag_res2 = apply_retag(&mut store, &config, &root, &retag_plan2).unwrap();
+        assert_eq!(retag_res2.updated_tracks, 1);
+        assert_eq!(retag_res2.hook_warnings.len(), 1);
+        assert_eq!(retag_res2.hook_warnings[0].hook, "post_retag");
+        assert!(retag_res2.hook_warnings[0].message.contains("42"));
+        assert!(retag_res2.hook_warnings[0].message.contains("hook-boom"));
+        // Committed disk & SQLite change must still be intact.
+        assert_eq!(
+            store
+                .query_tracks(&Query::parse("year:2017").unwrap(), &ListOptions::default())
+                .unwrap()
+                .len(),
+            1
         );
     }
 }

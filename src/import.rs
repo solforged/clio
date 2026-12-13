@@ -4,7 +4,9 @@ use crate::matcher::{
     score_candidate,
 };
 use crate::model::{CreditRole, Idiom, Provenance, ProvenanceSource, ReleaseDetail, TrackDetail};
-use crate::ops::{AttrEdit, OpsError, UndoOp, has_front_cover};
+use crate::ops::{
+    AttrEdit, HookEvent, HookPayload, HookWarning, OpsError, UndoOp, has_front_cover, run_hook,
+};
 use crate::paths::{PathError, PathOptions, compile_rules, parent_dir, plan_library_paths};
 use crate::provider::acoustid::AcoustIdClient;
 use crate::provider::coverart::CoverArtClient;
@@ -15,8 +17,8 @@ use crate::provider::{
 };
 use crate::store::{ReviewRow, Store, StoreError, unix_now_secs};
 use crate::tags::{
-    TagError, TagFieldDiff, TagSnapshot, compute_head_hash, cover_priority, into_scanned_track,
-    is_audio_path, read_tags, write_catalog_tags,
+    TagError, TagFieldDiff, TagSnapshot, catalog_composers, compute_head_hash, cover_priority,
+    into_scanned_track, is_audio_path, read_tags, write_catalog_tags,
 };
 use ignore::WalkBuilder;
 use rayon::prelude::*;
@@ -109,6 +111,8 @@ pub struct ImportedReleaseSummary {
     pub track_count: usize,
     pub dest_dir: String,
     pub batch_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_warnings: Vec<HookWarning>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -127,6 +131,8 @@ pub struct ImportReport {
     pub queued: Vec<QueuedReviewSummary>,
     pub errors: Vec<String>,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_warnings: Vec<HookWarning>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -248,6 +254,7 @@ pub fn import_paths(
                     track_count: group.files.len(),
                     dest_dir: "(dry-run)".to_string(),
                     batch_id: None,
+                    hook_warnings: Vec::new(),
                 });
             } else {
                 match commit_as_is(
@@ -299,6 +306,7 @@ pub fn import_paths(
                         track_count: group.files.len(),
                         dest_dir: "(dry-run)".to_string(),
                         batch_id: None,
+                        hook_warnings: Vec::new(),
                     });
                 } else {
                     match commit_matched(
@@ -361,11 +369,33 @@ pub fn import_paths(
         }
     }
 
+    let mut hook_warnings = Vec::new();
+    let imported_tracks: usize = imported.iter().map(|r| r.track_count).sum();
+    if !opts.dry_run && imported_tracks > 0 {
+        let batch_ids: Vec<i64> = imported.iter().filter_map(|r| r.batch_id).collect();
+        let dest_dirs: Vec<String> = imported
+            .iter()
+            .filter(|r| !r.dest_dir.is_empty())
+            .map(|r| r.dest_dir.clone())
+            .collect();
+        let payload = HookPayload::new(
+            HookEvent::PostImport,
+            root,
+            imported_tracks,
+            batch_ids,
+            dest_dirs,
+        );
+        if let Some(warning) = run_hook(config, HookEvent::PostImport, &payload) {
+            hook_warnings.push(warning);
+        }
+    }
+
     Ok(ImportReport {
         imported,
         queued,
         errors,
         elapsed_ms: started.elapsed().as_millis() as u64,
+        hook_warnings,
     })
 }
 
@@ -433,7 +463,7 @@ pub fn apply_review_candidate(
 
     let attrs = merge_attrs(&payload.extra_attrs, extra_attrs);
 
-    let summary = commit_matched(
+    let mut summary = commit_matched(
         store,
         config,
         root,
@@ -447,6 +477,23 @@ pub fn apply_review_candidate(
         Some(review_id),
     )?;
     store.update_review_status(review_id, "applied", unix_now_secs())?;
+    if summary.track_count > 0 {
+        let batch_ids = summary.batch_id.into_iter().collect();
+        let paths = (!summary.dest_dir.is_empty())
+            .then(|| summary.dest_dir.clone())
+            .into_iter()
+            .collect();
+        let hook_payload = HookPayload::new(
+            HookEvent::PostImport,
+            root,
+            summary.track_count,
+            batch_ids,
+            paths,
+        );
+        if let Some(warning) = run_hook(config, HookEvent::PostImport, &hook_payload) {
+            summary.hook_warnings.push(warning);
+        }
+    }
     Ok(summary)
 }
 
@@ -463,7 +510,7 @@ pub fn apply_review_as_is(
     }
     let attrs = merge_attrs(&payload.extra_attrs, extra_attrs);
 
-    let summary = commit_as_is(
+    let mut summary = commit_as_is(
         store,
         config,
         root,
@@ -473,6 +520,23 @@ pub fn apply_review_as_is(
         Some(review_id),
     )?;
     store.update_review_status(review_id, "applied", unix_now_secs())?;
+    if summary.track_count > 0 {
+        let batch_ids = summary.batch_id.into_iter().collect();
+        let paths = (!summary.dest_dir.is_empty())
+            .then(|| summary.dest_dir.clone())
+            .into_iter()
+            .collect();
+        let hook_payload = HookPayload::new(
+            HookEvent::PostImport,
+            root,
+            summary.track_count,
+            batch_ids,
+            paths,
+        );
+        if let Some(warning) = run_hook(config, HookEvent::PostImport, &hook_payload) {
+            summary.hook_warnings.push(warning);
+        }
+    }
     Ok(summary)
 }
 
@@ -1018,6 +1082,7 @@ fn commit_matched(
         track_count: candidate.mappings.len(),
         dest_dir: dest_dir_sample,
         batch_id: Some(batch_id),
+        hook_warnings: Vec::new(),
     })
 }
 
@@ -1108,6 +1173,7 @@ fn commit_as_is(
         track_count: group.files.len(),
         dest_dir: dest_dir_sample,
         batch_id: Some(batch_id),
+        hook_warnings: Vec::new(),
     })
 }
 
@@ -1354,11 +1420,13 @@ fn catalog_tags_after(
     after.track_total = Some(track.track_total);
     after.disc_number = Some(track.disc_number);
     after.disc_total = Some(track.disc_total);
-    if let Some(year) = release.year {
-        after.year = Some(year);
+    if let Some(date) = release.effective_release_date() {
+        after.year = crate::model::parse_year_prefix(&date).or(release.year);
+        after.release_date = Some(date);
     }
-    if let Some(year) = release.original_year {
-        after.original_year = Some(year);
+    if let Some(orig_date) = release.effective_original_release_date() {
+        after.original_year = crate::model::parse_year_prefix(&orig_date).or(release.original_year);
+        after.original_release_date = Some(orig_date);
     }
     if let Some(label) = &release.label {
         after.label = text(label);
@@ -1371,6 +1439,10 @@ fn catalog_tags_after(
     }
     if let Some(work) = &track.work {
         after.work = text(work);
+    }
+    let (composers, distinct_original) = catalog_composers(track);
+    if !composers.is_empty() {
+        after.composer = Some(composers.join("; "));
     }
     let credited = |role: CreditRole| -> Option<String> {
         let names: Vec<String> = track
@@ -1385,7 +1457,6 @@ fn catalog_tags_after(
         (!names.is_empty()).then(|| names.join("; "))
     };
     for (role, field) in [
-        (CreditRole::Composer, &mut after.composer),
         (CreditRole::Conductor, &mut after.conductor),
         (CreditRole::Arranger, &mut after.arranger),
         (CreditRole::Lyricist, &mut after.lyricist),
@@ -1396,13 +1467,13 @@ fn catalog_tags_after(
             *field = Some(names);
         }
     }
-    if let Some(composer) = &track.work_composer
+    if (!composers.is_empty() || distinct_original.is_some())
         && matches!(
             file_ext.to_ascii_lowercase().as_str(),
             "flac" | "ogg" | "oga" | "opus" | "spx"
         )
     {
-        after.original_composer = Some(composer.clone());
+        after.original_composer = distinct_original;
     }
     after
 }
@@ -1909,7 +1980,9 @@ mod tests {
             album_artists: vec!["Justin E. Bell".to_string()],
             mb_album_artist_ids: Vec::new(),
             year: Some(2016),
+            release_date: None,
             original_year: Some(2016),
+            original_release_date: None,
             label: Some("Obsidian".to_string()),
             catalog_number: Some("OBS-01".to_string()),
             country: None,
@@ -2139,13 +2212,31 @@ mod tests {
             Some("Tyranny (Original Soundtrack)")
         );
 
-        // Credits replace their role's tag; the work composer only goes into Vorbis-style files.
+        // Straight recording (work_composer matches COMPOSER) must NOT emit original_composer,
+        // and must clear a stale ORIGINAL_COMPOSER on Vorbis-style files.
         release.tracks[0].credits.push(crate::model::Credit {
             name: "Justin E. Bell".to_string(),
             role: CreditRole::Composer,
             instrument: None,
             mb_artist_id: None,
         });
+        release.tracks[0].work_composer = Some("Justin E. Bell".to_string());
+        let straight = catalog_tag_changes(&before, &release, &release.tracks[0], "FLAC");
+        assert!(straight.iter().any(|c| c.field == "composer"));
+        assert!(!straight.iter().any(|c| c.field == "original_composer"));
+
+        let mut stale_before = before.clone();
+        stale_before.original_composer = Some("Justin E. Bell".to_string());
+        let cleared_flac = catalog_tag_changes(&stale_before, &release, &release.tracks[0], "FLAC");
+        assert!(cleared_flac.iter().any(|c| {
+            c.field == "original_composer"
+                && c.before.as_deref() == Some("Justin E. Bell")
+                && c.after.is_none()
+        }));
+        let kept_mp3 = catalog_tag_changes(&stale_before, &release, &release.tracks[0], "mp3");
+        assert!(!kept_mp3.iter().any(|c| c.field == "original_composer"));
+
+        // Distinct original composer (arrangement) goes into Vorbis-style files only.
         release.tracks[0].work_composer = Some("Bach".to_string());
         let flac = catalog_tag_changes(&before, &release, &release.tracks[0], "FLAC");
         let mp3 = catalog_tag_changes(&before, &release, &release.tracks[0], "mp3");
@@ -2153,6 +2244,15 @@ mod tests {
         assert!(flac.iter().any(|c| c.field == "original_composer"));
         assert!(mp3.iter().any(|c| c.field == "composer"));
         assert!(!mp3.iter().any(|c| c.field == "original_composer"));
+
+        // Refining a 4-digit year to a full ISO date reports a release_date diff.
+        release.release_date = Some("2016-11-10".to_string());
+        let dated = catalog_tag_changes(&before, &release, &release.tracks[0], "flac");
+        assert!(dated.iter().any(|c| {
+            c.field == "release_date"
+                && c.before.as_deref() == Some("2016")
+                && c.after.as_deref() == Some("2016-11-10")
+        }));
     }
 
     #[test]
@@ -2426,5 +2526,104 @@ mod tests {
 
         reopen_review_item(&mut fx.store, fx.review_id).unwrap();
         assert_eq!(list_reviews(&fx.store, false).unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_import_hook_runs_on_apply_and_skips_dry_run_and_queued_only() {
+        let dir = TempDir::new().unwrap();
+        let lib_root = dir.path().join("library");
+        let incoming = dir.path().join("incoming/tyranny");
+        fs::create_dir_all(&lib_root).unwrap();
+        make_incoming_flac(
+            &incoming.join("01.flac"),
+            "Terratus",
+            "Justin E. Bell",
+            "Tyranny",
+            1,
+        );
+
+        let log_file = dir.path().join("post_import.log");
+        let mut store = Store::open_in_memory().unwrap();
+        let mut config = Config::default();
+        config.library.root = lib_root.clone();
+        config.hooks.insert(
+            "post_import".to_string(),
+            vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                r#"printf '%s|%s|%s|%s\n' "$CLIO_HOOK" "$CLIO_CHANGED_COUNT" "$CLIO_BATCH_ID" "$(cat)" >> "$1""#
+                    .to_string(),
+                "sh".to_string(),
+                log_file.display().to_string(),
+            ],
+        );
+
+        // 1. Dry-run import must NOT run post_import.
+        let mut dry_opts = ImportOptions::from_config(&config);
+        dry_opts.no_autotag = true;
+        dry_opts.dry_run = true;
+        let dry_report = import_paths(
+            &mut store,
+            &config,
+            &lib_root,
+            std::slice::from_ref(&incoming),
+            &dry_opts,
+            None,
+        )
+        .unwrap();
+        assert_eq!(dry_report.imported.len(), 1);
+        assert!(!log_file.exists());
+
+        // 2. Offline import that only queues for review (0 imported) must NOT run post_import.
+        let mut queue_opts = ImportOptions::from_config(&config);
+        queue_opts.offline = true;
+        queue_opts.fingerprint = false;
+        let queue_report = import_paths(
+            &mut store,
+            &config,
+            &lib_root,
+            std::slice::from_ref(&incoming),
+            &queue_opts,
+            None,
+        )
+        .unwrap();
+        assert_eq!(queue_report.imported.len(), 0);
+        assert_eq!(queue_report.queued.len(), 1);
+        assert!(!log_file.exists());
+
+        // 3. Resolving the queued item via apply_review_as_is MUST run post_import.
+        let review_id = queue_report.queued[0].review_id.unwrap();
+        let summary = apply_review_as_is(&mut store, &config, &lib_root, review_id, &[]).unwrap();
+        assert!(summary.hook_warnings.is_empty());
+        let logged = fs::read_to_string(&log_file).unwrap();
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with(&format!("post_import|1|{}|", summary.batch_id.unwrap())));
+
+        // 4. Direct non-dry-run as-is import MUST run post_import too.
+        let incoming2 = dir.path().join("incoming/other");
+        make_incoming_flac(
+            &incoming2.join("01.flac"),
+            "Second",
+            "Justin E. Bell",
+            "Pillars",
+            1,
+        );
+        let mut apply_opts = ImportOptions::from_config(&config);
+        apply_opts.no_autotag = true;
+        let report = import_paths(
+            &mut store,
+            &config,
+            &lib_root,
+            std::slice::from_ref(&incoming2),
+            &apply_opts,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.imported.len(), 1);
+        assert!(report.hook_warnings.is_empty());
+        let logged2 = fs::read_to_string(&log_file).unwrap();
+        assert_eq!(logged2.lines().count(), 2);
     }
 }

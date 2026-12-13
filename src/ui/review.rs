@@ -1840,7 +1840,9 @@ fn field_label(field: &str) -> String {
         "album" => "Album",
         "genre" => "Genre",
         "year" => "Year",
+        "release_date" => "Release date",
         "original_year" => "Original year",
+        "original_release_date" => "Original date",
         "track_number" => "Track",
         "track_total" => "Track total",
         "disc_number" => "Disc",
@@ -2216,6 +2218,10 @@ impl Runner<'_> {
             Choice::Candidate(_) => format!("Imported {} · {tracks}", summary.release_title),
             Choice::AsIs => format!("Imported {} as-is · {tracks}", summary.release_title),
         };
+        let hook_sub = summary
+            .hook_warnings
+            .first()
+            .map(|w| format!("Hook `{}` failed: {}", w.hook, w.message));
         match summary.batch_id {
             Some(batch_id) => {
                 self.app.settle(
@@ -2223,12 +2229,12 @@ impl Runner<'_> {
                     Outcome::Imported { batch_id },
                     summary.release_title.clone(),
                 );
-                self.app.notify(Tone::Success, text, None, true);
+                self.app.notify(Tone::Success, text, hook_sub, true);
             }
             None => {
                 // An import that journals nothing cannot be undone; leave the item where it is.
                 self.app.advance(self.env.store);
-                self.app.notify(Tone::Success, text, None, false);
+                self.app.notify(Tone::Success, text, hook_sub, false);
             }
         }
     }
@@ -2643,7 +2649,9 @@ mod tests {
                 album_artists: vec!["Justin Bell".to_string()],
                 mb_album_artist_ids: Vec::new(),
                 year: Some(2016),
+                release_date: None,
                 original_year: Some(2016),
+                original_release_date: None,
                 label: Some("Paradox Interactive".to_string()),
                 catalog_number: None,
                 country: None,

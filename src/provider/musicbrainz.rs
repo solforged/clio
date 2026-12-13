@@ -1,8 +1,11 @@
-use crate::model::{Credit, CreditRole, Idiom, ProvenanceSource};
+use crate::model::{
+    Credit, CreditRole, Idiom, ProvenanceSource, name_key, normalize_iso_date, parse_year_prefix,
+};
 use crate::provider::{
     CatalogRelease, CatalogTrack, HttpTransport, MetadataProvider, ProviderError, percent_encode,
 };
 use serde::Deserialize;
+use std::collections::HashSet;
 
 const MB_BASE: &str = "https://musicbrainz.org/ws/2";
 const RELEASE_INC: &str = "recordings+artists+labels+release-groups+artist-rels+recording-level-rels+work-rels+work-level-rels";
@@ -117,12 +120,22 @@ impl MetadataProvider for MusicBrainzClient<'_> {
 fn convert_release(raw: MbRelease) -> CatalogRelease {
     let (album_artist, album_artists, mb_album_artist_ids) =
         parse_artist_credit(&raw.artist_credit);
-    let year = raw.date.as_deref().and_then(parse_year);
-    let original_year = raw
+    let release_date = raw.date.as_deref().and_then(normalize_iso_date);
+    let year = release_date
+        .as_deref()
+        .and_then(parse_year_prefix)
+        .or_else(|| raw.date.as_deref().and_then(parse_year_prefix));
+    let raw_orig_date = raw
         .release_group
         .as_ref()
-        .and_then(|rg| rg.first_release_date.as_deref())
-        .and_then(parse_year)
+        .and_then(|rg| rg.first_release_date.as_deref());
+    let original_release_date = raw_orig_date
+        .and_then(normalize_iso_date)
+        .or_else(|| release_date.clone());
+    let original_year = original_release_date
+        .as_deref()
+        .and_then(parse_year_prefix)
+        .or_else(|| raw_orig_date.and_then(parse_year_prefix))
         .or(year);
     let mb_release_group_id = raw.release_group.as_ref().map(|rg| rg.id.clone());
     let idiom_hint = raw.release_group.as_ref().and_then(infer_mb_idiom);
@@ -201,7 +214,9 @@ fn convert_release(raw: MbRelease) -> CatalogRelease {
         album_artists,
         mb_album_artist_ids,
         year,
+        release_date,
         original_year,
+        original_release_date,
         label,
         catalog_number,
         country: raw.country,
@@ -241,7 +256,10 @@ fn extract_recording_relations(
 ) -> (Option<String>, Option<String>, Option<String>, Vec<Credit>) {
     let mut work = None;
     let mut mb_work_id = None;
-    let mut work_composer = None;
+    let mut work_composers: Vec<Credit> = Vec::new();
+    let mut work_composer_keys: HashSet<String> = HashSet::new();
+    let mut recording_composers: Vec<Credit> = Vec::new();
+    let mut recording_composer_keys: HashSet<String> = HashSet::new();
     let mut credits = Vec::new();
 
     for rel in relations {
@@ -257,15 +275,14 @@ fn extract_recording_relations(
                 let wt = wrel.rel_type.to_ascii_lowercase();
                 if let Some(artist) = &wrel.artist {
                     if wt == "composer" {
-                        if work_composer.is_none() {
-                            work_composer = Some(artist.name.clone());
+                        if work_composer_keys.insert(name_key(&artist.name)) {
+                            work_composers.push(Credit {
+                                name: artist.name.clone(),
+                                role: CreditRole::Composer,
+                                instrument: None,
+                                mb_artist_id: Some(artist.id.clone()),
+                            });
                         }
-                        credits.push(Credit {
-                            name: artist.name.clone(),
-                            role: CreditRole::Composer,
-                            instrument: None,
-                            mb_artist_id: Some(artist.id.clone()),
-                        });
                     } else if wt == "lyricist" {
                         credits.push(Credit {
                             name: artist.name.clone(),
@@ -283,7 +300,17 @@ fn extract_recording_relations(
             continue;
         };
         let role = match rel_type.as_str() {
-            "composer" => CreditRole::Composer,
+            "composer" => {
+                if recording_composer_keys.insert(name_key(&artist.name)) {
+                    recording_composers.push(Credit {
+                        name: artist.name.clone(),
+                        role: CreditRole::Composer,
+                        instrument: None,
+                        mb_artist_id: Some(artist.id.clone()),
+                    });
+                }
+                continue;
+            }
             "lyricist" => CreditRole::Lyricist,
             "arranger" | "orchestrator" => CreditRole::Arranger,
             "conductor" => CreditRole::Conductor,
@@ -313,6 +340,19 @@ fn extract_recording_relations(
         });
     }
 
+    let work_composer = (!work_composers.is_empty()).then(|| {
+        work_composers
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+    });
+    if recording_composers.is_empty() {
+        credits.extend(work_composers);
+    } else {
+        credits.extend(recording_composers);
+    }
+
     (work, mb_work_id, work_composer, credits)
 }
 
@@ -336,10 +376,6 @@ fn infer_mb_idiom(rg: &MbReleaseGroup) -> Option<Idiom> {
         Some("album") | Some("ep") => Some(Idiom::Album),
         _ => None,
     }
-}
-
-fn parse_year(date: &str) -> Option<i32> {
-    date.trim().get(..4)?.parse::<i32>().ok().filter(|&y| y > 0)
 }
 
 fn escape_lucene(input: &str) -> String {
@@ -570,6 +606,9 @@ mod tests {
         assert_eq!(rel.title, "Tyranny Official Soundtrack");
         assert_eq!(rel.idiom_hint, Some(Idiom::Score));
         assert_eq!(rel.year, Some(2016));
+        assert_eq!(rel.release_date.as_deref(), Some("2016-11-10"));
+        assert_eq!(rel.original_year, Some(2016));
+        assert_eq!(rel.original_release_date.as_deref(), Some("2016-11-10"));
         assert_eq!(rel.label.as_deref(), Some("Obsidian"));
         assert_eq!(rel.tracks.len(), 1);
         assert_eq!(rel.tracks[0].work.as_deref(), Some("Kyros Theme"));
@@ -582,5 +621,107 @@ mod tests {
                 && c.name == "Joanne Hogg"
                 && c.instrument.as_deref() == Some("lead vocals")
         }));
+    }
+
+    #[test]
+    fn preserves_co_composers_and_separates_recording_vs_work_composer() {
+        let mbid = "22222222-2222-2222-2222-222222222222";
+        let url = format!("{MB_BASE}/release/{mbid}?inc={RELEASE_INC}&fmt=json");
+        let body = r#"{
+            "id": "22222222-2222-2222-2222-222222222222",
+            "title": "Transcriptions",
+            "date": "2020-05",
+            "artist-credit": [{"name": "Ensemble", "artist": {"id": "a0", "name": "Ensemble"}}],
+            "release-group": {
+                "id": "rg2",
+                "primary-type": "Album",
+                "first-release-date": "1968-10-15"
+            },
+            "media": [{
+                "position": 1,
+                "tracks": [
+                    {
+                        "id": "t1",
+                        "position": 1,
+                        "title": "Co-Composed Track",
+                        "recording": {
+                            "id": "rec1",
+                            "relations": [
+                                {"type": "performance", "work": {
+                                    "id": "w1",
+                                    "title": "Joint Work",
+                                    "relations": [
+                                        {"type": "composer", "artist": {"id": "c1", "name": "John Lennon"}},
+                                        {"type": "composer", "artist": {"id": "c2", "name": "Paul McCartney"}}
+                                    ]
+                                }}
+                            ]
+                        }
+                    },
+                    {
+                        "id": "t2",
+                        "position": 2,
+                        "title": "Switched-On Bach",
+                        "recording": {
+                            "id": "rec2",
+                            "relations": [
+                                {"type": "composer", "artist": {"id": "c3", "name": "Wendy Carlos"}},
+                                {"type": "performance", "work": {
+                                    "id": "w2",
+                                    "title": "Brandenburg Concerto No. 3",
+                                    "relations": [
+                                        {"type": "composer", "artist": {"id": "c4", "name": "Johann Sebastian Bach"}}
+                                    ]
+                                }}
+                            ]
+                        }
+                    }
+                ]
+            }]
+        }"#;
+
+        let mut map = HashMap::new();
+        map.insert(
+            url,
+            HttpResponse {
+                status: 200,
+                content_type: Some("application/json".into()),
+                body: body.as_bytes().to_vec(),
+            },
+        );
+        let http = MockHttp(map);
+        let mb = MusicBrainzClient::new(&http);
+        let rel = mb.lookup_release(mbid).unwrap().unwrap();
+
+        assert_eq!(rel.year, Some(2020));
+        assert_eq!(rel.release_date.as_deref(), Some("2020-05"));
+        assert_eq!(rel.original_year, Some(1968));
+        assert_eq!(rel.original_release_date.as_deref(), Some("1968-10-15"));
+
+        // Track 1: both co-composers preserved on both credits and work_composer.
+        let t1_composers: Vec<&str> = rel.tracks[0]
+            .credits
+            .iter()
+            .filter(|c| c.role == CreditRole::Composer)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(t1_composers, vec!["John Lennon", "Paul McCartney"]);
+        assert_eq!(
+            rel.tracks[0].work_composer.as_deref(),
+            Some("John Lennon; Paul McCartney")
+        );
+
+        // Track 2: recording-level composer stays on COMPOSER; work composer stays distinct.
+        let t2_composers: Vec<&str> = rel.tracks[1]
+            .credits
+            .iter()
+            .filter(|c| c.role == CreditRole::Composer)
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(t2_composers, vec!["Wendy Carlos"]);
+        assert_eq!(
+            rel.tracks[1].work_composer.as_deref(),
+            Some("Johann Sebastian Bach")
+        );
     }
 }

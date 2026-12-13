@@ -9,8 +9,8 @@ use clio::import::{
     apply_review_candidate, import_paths, list_reviews, load_review_payload, skip_review_item,
 };
 use clio::ops::{
-    AttrEdit, AttrScope, OrganizePlan, RetagPlan, apply_attr, apply_organize, apply_retag,
-    apply_undo, plan_organize, plan_retag,
+    AttrEdit, AttrScope, HookWarning, OrganizePlan, RetagPlan, apply_attr, apply_organize,
+    apply_retag, apply_undo, plan_organize, plan_retag,
 };
 use clio::player::queue::{QueueEntry, RepeatMode};
 use clio::provider::{CachedHttpClient, HttpTransport};
@@ -665,8 +665,8 @@ fn run(cli: Cli) -> Result<(), String> {
 
             if plan.moves.is_empty() && plan.cover_moves.is_empty() {
                 if cli.json {
-                    let res =
-                        apply_organize(&mut store, &root, &plan).map_err(|e| e.to_string())?;
+                    let res = apply_organize(&mut store, &loaded.config, &root, &plan)
+                        .map_err(|e| e.to_string())?;
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
@@ -692,7 +692,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
-            let res = apply_organize(&mut store, &root, &plan).map_err(|e| e.to_string())?;
+            let res = apply_organize(&mut store, &loaded.config, &root, &plan)
+                .map_err(|e| e.to_string())?;
+            emit_hook_warnings(&res.hook_warnings);
             if cli.json {
                 println!(
                     "{}",
@@ -731,7 +733,8 @@ fn run(cli: Cli) -> Result<(), String> {
 
             if plan.edits.is_empty() {
                 if cli.json {
-                    let res = apply_retag(&mut store, &root, &plan).map_err(|e| e.to_string())?;
+                    let res = apply_retag(&mut store, &loaded.config, &root, &plan)
+                        .map_err(|e| e.to_string())?;
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&res).map_err(|e| e.to_string())?
@@ -750,7 +753,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
-            let res = apply_retag(&mut store, &root, &plan).map_err(|e| e.to_string())?;
+            let res =
+                apply_retag(&mut store, &loaded.config, &root, &plan).map_err(|e| e.to_string())?;
+            emit_hook_warnings(&res.hook_warnings);
             if cli.json {
                 println!(
                     "{}",
@@ -889,6 +894,7 @@ fn run(cli: Cli) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())?;
 
+            emit_hook_warnings(&report.hook_warnings);
             if cli.json {
                 println!(
                     "{}",
@@ -952,6 +958,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let summary =
                     apply_review_as_is(&mut store, &loaded.config, &root, id, &extra_attrs)
                         .map_err(|e| e.to_string())?;
+                emit_hook_warnings(&summary.hook_warnings);
                 if cli.json {
                     println!(
                         "{}",
@@ -984,6 +991,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     Some(&http),
                 )
                 .map_err(|e| e.to_string())?;
+                emit_hook_warnings(&summary.hook_warnings);
                 if cli.json {
                     println!(
                         "{}",
@@ -1424,6 +1432,15 @@ fn build_tag_patch(args: &RetagArgs) -> Result<TagPatch, String> {
     Ok(patch)
 }
 
+fn emit_hook_warnings(warnings: &[HookWarning]) {
+    for warning in warnings {
+        eprintln!(
+            "clio: warning: hook `{}` failed: {}",
+            warning.hook, warning.message
+        );
+    }
+}
+
 fn confirm_prompt(question: &str) -> Result<bool, String> {
     if !io::stdin().is_terminal() {
         return Err("refusing to modify files without a TTY (pass --yes or --dry-run)".to_string());
@@ -1682,6 +1699,7 @@ fn run_interactive_review(
                         Some(&http),
                     )
                     .map_err(|e| e.to_string())?;
+                    emit_hook_warnings(&summary.hook_warnings);
                     println!(
                         "Imported {} — {} -> {} (undo: clio undo {})",
                         summary.album_artist,
@@ -1694,6 +1712,7 @@ fn run_interactive_review(
                 "u" | "U" => {
                     let summary = apply_review_as_is(store, config, root, row.id, &session_attrs)
                         .map_err(|e| e.to_string())?;
+                    emit_hook_warnings(&summary.hook_warnings);
                     println!(
                         "Imported as-is: {} — {} -> {} (undo: clio undo {})",
                         summary.album_artist,
@@ -1756,6 +1775,7 @@ fn run_interactive_review(
                             Some(&http),
                         )
                         .map_err(|e| e.to_string())?;
+                        emit_hook_warnings(&summary.hook_warnings);
                         println!(
                             "Imported {} — {} -> {} (undo: clio undo {})",
                             summary.album_artist,

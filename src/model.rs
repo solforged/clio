@@ -374,18 +374,69 @@ pub fn name_key(name: &str) -> String {
     fold_search_text(&clean_name(name))
 }
 
+const EXPLICIT_CREDIT_SEPARATORS: [&str; 4] = [";", " feat. ", " ft. ", " featuring "];
+const AMBIGUOUS_CREDIT_SEPARATORS: [&str; 4] = [" & ", " and ", ",", "/"];
+
+/// Parses a leading 4-digit year (`YYYY`, > 0) from an ISO date or tag string.
+pub fn parse_year_prefix(raw: &str) -> Option<i32> {
+    let prefix = raw.trim().get(..4)?;
+    if !prefix.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    prefix.parse::<i32>().ok().filter(|&y| y > 0)
+}
+
+/// Normalizes an ISO-8601 release date into `YYYY-MM-DD`, `YYYY-MM`, or `YYYY`.
+///
+/// Accepts full timestamps (e.g. `2016-11-10T00:00:00Z`) by stripping the time suffix,
+/// and trims MusicBrainz/tagger unknown-component tails (`-??`, `-00`).
+pub fn normalize_iso_date(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    let year = parse_year_prefix(s)?;
+    let rest = &s[4..];
+    if rest.is_empty() || matches!(rest, "-00" | "-??" | "-00-00" | "-??-??") {
+        return Some(format!("{year:04}"));
+    }
+    let after_year = rest.strip_prefix('-')?;
+    let month_str = after_year.get(..2)?;
+    if !month_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let month: u32 = month_str.parse().ok()?;
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let after_month = &after_year[2..];
+    if after_month.is_empty() || matches!(after_month, "-00" | "-??") {
+        return Some(format!("{year:04}-{month:02}"));
+    }
+    let after_dash = after_month.strip_prefix('-')?;
+    let day_str = after_dash.get(..2)?;
+    if !day_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let day: u32 = day_str.parse().ok()?;
+    if !(1..=31).contains(&day) {
+        return None;
+    }
+    let tail = &after_dash[2..];
+    if tail.is_empty() || tail.starts_with(['T', 't', ' ']) {
+        return Some(format!("{year:04}-{month:02}-{day:02}"));
+    }
+    None
+}
+
 /// Conservative credit splitting matching Meret's conventions:
 /// `;`, `feat.`, `ft.`, `featuring` always split; `&`, `and`, `,`, `/` split only when
 /// every part has at least two words (preserving "Simon & Garfunkel", "AC/DC", "Gibbons, Orlando").
 pub fn split_credit(written: &str) -> Vec<String> {
-    let explicit = [";", " feat. ", " ft. ", " featuring "];
     let mut out = Vec::new();
     let mut start = 0;
     for (i, _) in written.char_indices() {
         if i < start {
             continue;
         }
-        if let Some(sep) = explicit
+        if let Some(sep) = EXPLICIT_CREDIT_SEPARATORS
             .iter()
             .find(|s| ascii_starts_with(&written[i..], s))
         {
@@ -398,6 +449,26 @@ pub fn split_credit(written: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     out.retain(|s| seen.insert(name_key(s)));
     out
+}
+
+/// Whether a single canonical artist name contains credit separators or would not round-trip
+/// verbatim through `split_credit`, so tag writers should emit an explicit 1-element
+/// `ARTISTS` / `ALBUMARTISTS` tag to keep scanning unambiguous.
+pub fn needs_explicit_artist_tag(written: &str, canonical: &str) -> bool {
+    let clean_canonical = clean_name(canonical);
+    if clean_canonical.is_empty() {
+        return false;
+    }
+    let split = split_credit(written);
+    if split.len() != 1 || name_key(&split[0]) != name_key(&clean_canonical) {
+        return true;
+    }
+    [written, canonical].iter().any(|text| {
+        EXPLICIT_CREDIT_SEPARATORS
+            .iter()
+            .chain(&AMBIGUOUS_CREDIT_SEPARATORS)
+            .any(|sep| contains_ascii_case_insensitive(text, sep))
+    })
 }
 
 /// Explicit multi-value tags (`ARTISTS`, `ALBUMARTISTS`, or repeated frames) outrank heuristic splitting.
@@ -456,8 +527,18 @@ fn ascii_starts_with(text: &str, prefix: &str) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n.len())
+        .any(|w| w.eq_ignore_ascii_case(n))
+}
+
 fn split_ambiguous(text: &str, out: &mut Vec<String>) {
-    let separators = [" & ", " and ", ",", "/"];
     let mut parts = Vec::new();
     let mut start = 0;
     let mut commas = 0usize;
@@ -465,7 +546,10 @@ fn split_ambiguous(text: &str, out: &mut Vec<String>) {
         if i < start {
             continue;
         }
-        if let Some(sep) = separators.iter().find(|s| ascii_starts_with(&text[i..], s)) {
+        if let Some(sep) = AMBIGUOUS_CREDIT_SEPARATORS
+            .iter()
+            .find(|s| ascii_starts_with(&text[i..], s))
+        {
             parts.push(text[start..i].trim());
             commas += usize::from(*sep == ",");
             start = i + sep.len();
@@ -590,5 +674,50 @@ mod tests {
             extract_role_people(&raw),
             vec![("Joji Hirota".to_string(), Some("shakuhachi".to_string()))]
         );
+    }
+
+    #[test]
+    fn normalizes_iso_dates_across_precision_levels() {
+        assert_eq!(
+            normalize_iso_date("2016-11-10").as_deref(),
+            Some("2016-11-10")
+        );
+        assert_eq!(normalize_iso_date("2016-11").as_deref(), Some("2016-11"));
+        assert_eq!(normalize_iso_date("2016").as_deref(), Some("2016"));
+        assert_eq!(
+            normalize_iso_date("2016-11-10T08:00:00Z").as_deref(),
+            Some("2016-11-10")
+        );
+        assert_eq!(normalize_iso_date("2016-??-??").as_deref(), Some("2016"));
+        assert_eq!(normalize_iso_date("2016-11-00").as_deref(), Some("2016-11"));
+        assert_eq!(normalize_iso_date("2016-13-01"), None);
+        assert_eq!(normalize_iso_date("0000"), None);
+        assert_eq!(normalize_iso_date("+201"), None);
+    }
+
+    #[test]
+    fn detects_ambiguous_single_artist_names_needing_explicit_tag() {
+        assert!(!needs_explicit_artist_tag(
+            "Justin E. Bell",
+            "Justin E. Bell"
+        ));
+        assert!(!needs_explicit_artist_tag("Glenn Gould", "Glenn Gould"));
+        assert!(needs_explicit_artist_tag(
+            "Simon & Garfunkel",
+            "Simon & Garfunkel"
+        ));
+        assert!(needs_explicit_artist_tag(
+            "Earth, Wind & Fire",
+            "Earth, Wind & Fire"
+        ));
+        assert!(needs_explicit_artist_tag(
+            "Crosby, Stills & Nash",
+            "Crosby, Stills & Nash"
+        ));
+        assert!(needs_explicit_artist_tag(
+            "Nick Cave & The Bad Seeds",
+            "Nick Cave & The Bad Seeds"
+        ));
+        assert!(needs_explicit_artist_tag("AC/DC", "AC/DC"));
     }
 }
