@@ -120,9 +120,14 @@ pub fn format_release_rows_plain(rows: &[ReleaseRow]) -> String {
         } else {
             String::new()
         };
+        let tracks = if row.track_count == 1 {
+            "track"
+        } else {
+            "tracks"
+        };
         let _ = writeln!(
             out,
-            "{} — {}  ({year}, {}, {} tracks, {}, {formats}){missing}",
+            "{} — {}  ({year}, {}, {} {tracks}, {}, {formats}){missing}",
             row.album_artist,
             row.title,
             row.idiom,

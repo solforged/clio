@@ -1504,10 +1504,15 @@ fn print_undo_batches(batches: &[UndoBatchInfo]) {
 }
 
 fn print_scan_report(report: &ScanReport) {
+    let secs = report.elapsed_ms / 1000;
+    let took = if secs < 60 {
+        format!("{:.1}s", report.elapsed_ms as f64 / 1000.0)
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    };
     println!(
-        "Scanned {} audio files in {} ms ({})",
+        "Scanned {} audio files in {took} ({})",
         report.scanned_files,
-        report.elapsed_ms,
         report.root.display()
     );
     println!(
